@@ -27,3 +27,5 @@ A macOS 26 app that makes a PC mouse and keyboard feel native on the Mac ([READM
 ## Status
 
 The latest release is the newest git tag (`git tag --sort=-creatordate | head -1`). What it shipped is in `ReleaseNotes/<version>.md` (the tag without a leading `v`).
+
+Next: none.
