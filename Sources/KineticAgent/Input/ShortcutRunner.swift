@@ -6,7 +6,7 @@ final class ShortcutRunner: @unchecked Sendable {
 
     private let queue = DispatchQueue(label: "kinetic.shortcuts", qos: .userInitiated)
 
-    func run(_ name: String) {
+    func run(_ name: String, onFailure: @escaping @Sendable (String) -> Void) {
         queue.async {
             let process = Process()
             process.executableURL = URL(fileURLWithPath: "/usr/bin/shortcuts")
@@ -14,7 +14,7 @@ final class ShortcutRunner: @unchecked Sendable {
             process.standardOutput = FileHandle.nullDevice
             process.standardError = FileHandle.nullDevice
             guard (try? process.run()) != nil else {
-                Self.beep()
+                onFailure("Kinetic couldn't start Shortcuts. Open the Shortcuts app and try again.")
                 return
             }
 
@@ -28,14 +28,8 @@ final class ShortcutRunner: @unchecked Sendable {
             terminator.cancel()
 
             if process.terminationStatus != 0 {
-                Self.beep()
+                onFailure("The shortcut didn't complete. Check that it still exists and runs in Shortcuts.")
             }
-        }
-    }
-
-    private static func beep() {
-        DispatchQueue.main.async {
-            SystemBeep.play()
         }
     }
 }

@@ -15,10 +15,37 @@ final class ActionRunner: @unchecked Sendable {
 
     private let hotkeys = SymbolicHotkeys()
     private let shortcuts = ShortcutRunner()
+    var onFailure: (@Sendable (ActionFailure) -> Void)?
 
     func run(_ action: KineticAction, at location: CGPoint?) {
-        if !perform(action, at: location) {
+        guard !perform(action, at: location) else { return }
+        let reason = switch action {
+        case let .desktop(number) where (1...16).contains(number):
+            "Enable Switch to Desktop \(number) in System Settings → Keyboard → Keyboard Shortcuts → Mission Control."
+        case .desktop:
+            "macOS supports shortcuts for desktops 1 through 16."
+        case .desktopPrevious, .desktopNext, .missionControl, .appExpose, .showDesktop:
+            "Enable the corresponding shortcut in System Settings → Keyboard → Keyboard Shortcuts → Mission Control."
+        case .spotlight:
+            "Enable the Spotlight shortcut in System Settings → Keyboard → Keyboard Shortcuts → Spotlight."
+        case .dictation:
+            "Set a Dictation shortcut in System Settings → Keyboard."
+        case .notificationCenter:
+            "Kinetic couldn't open Notification Center. Check that Kinetic Agent has Accessibility permission."
+        case .launchpad:
+            "Kinetic couldn't find the Apps launcher or an enabled Launchpad shortcut."
+        case .middleClick, .rightClick:
+            "This click action requires a mouse button press."
+        default:
+            "Kinetic couldn't perform this action."
+        }
+        reportFailure(action, reason: reason)
+    }
+
+    private func reportFailure(_ action: KineticAction, reason: String) {
+        DispatchQueue.main.async { [self] in
             SystemBeep.play()
+            onFailure?(ActionFailure(action: action.title, reason: reason))
         }
     }
 
@@ -43,7 +70,7 @@ final class ActionRunner: @unchecked Sendable {
         case .spotlight:
             return hotkeys.fire(.spotlight, fallback: KeyCombo(keyCode: KeyCodes.space, modifiers: KeyCombo.command))
         case .launchpad:
-            return hotkeys.fire(.launchpad, fallback: nil) || Self.openAppsLauncher()
+            return hotkeys.fire(.launchpad, fallback: nil) || openAppsLauncher()
         case .dictation:
             return hotkeys.fire(.dictation, fallback: nil)
         case .lockScreen:
@@ -85,9 +112,11 @@ final class ActionRunner: @unchecked Sendable {
         case let .keyCombo(combo):
             EventPoster.press(combo)
         case let .openApp(bundleID, _):
-            SystemOpener.open(bundleIdentifier: bundleID)
+            SystemOpener.open(bundleIdentifier: bundleID) { [self] in
+                reportFailure(action, reason: "macOS couldn't open the assigned app. Check that it is still installed.")
+            }
         case let .runShortcut(name):
-            shortcuts.run(name)
+            shortcuts.run(name) { [self] reason in reportFailure(action, reason: reason) }
         case .middleClick, .rightClick:
             // Mouse buttons are remapped by the event tap; only a key can get here, and it can't hold a click.
             return false
@@ -147,12 +176,14 @@ final class ActionRunner: @unchecked Sendable {
         return result == .success ? value : nil
     }
 
-    private static func openAppsLauncher() -> Bool {
+    private func openAppsLauncher() -> Bool {
         let launchers = ["/System/Applications/Apps.app", "/System/Applications/Launchpad.app"]
         guard let path = launchers.first(where: FileManager.default.fileExists(atPath:)) else {
             return false
         }
-        SystemOpener.open(path: path)
+        SystemOpener.open(path: path) { [self] in
+            reportFailure(.launchpad, reason: "macOS couldn't open the Apps launcher.")
+        }
         return true
     }
 

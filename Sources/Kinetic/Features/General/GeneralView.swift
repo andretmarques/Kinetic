@@ -3,10 +3,12 @@ import SwiftUI
 
 struct GeneralView: View {
     @Environment(SettingsStore.self) private var store
+    @Environment(ReleaseChecker.self) private var releases
     @State private var isConfirmingReset = false
 
     var body: some View {
         Form {
+            updatesSection
             agentSection
             permissionsSection
             devicesSection
@@ -19,7 +21,29 @@ struct GeneralView: View {
                 store.send(.resetToDefaults)
             }
         } message: {
-            Text("This removes every mouse profile, button mapping and keyboard setting. You can't undo it, but you can Export first.")
+            Text("This removes every mouse profile, button mapping and keyboard setting. You can undo it in this window or export a copy first.")
+        }
+    }
+
+    private var updatesSection: some View {
+        Section("Updates") {
+            LabeledContent {
+                HStack {
+                    if let release = releases.availableRelease {
+                        Link("View Release", destination: release.page)
+                    }
+                    Button("Check for Updates") { Task { await releases.check() } }
+                        .disabled(releases.isChecking)
+                }
+            } label: {
+                switch releases.status {
+                case .idle: Text("Kinetic updates")
+                case .checking: Text("Checking for updates…")
+                case .current: Text("Kinetic is up to date")
+                case let .available(release): Text("\(release.tag) is available")
+                case .failed: Text("Couldn't check for updates. Try again in a moment.")
+                }
+            }
         }
     }
 

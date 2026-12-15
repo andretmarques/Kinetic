@@ -7,6 +7,7 @@ public enum MenuBarCommand: Codable, Equatable, Sendable {
     case toggleFunctionKeys
     case setPointerSpeed(Double)
     case openSettings
+    case openActiveMouseSettings
     case quit
 }
 
@@ -27,6 +28,7 @@ public struct MenuBarModel: Codable, Equatable, Sendable {
     public let health: Health
     public let statusText: String
     public let devicesText: String
+    public let mouseScopeText: String
     public let tiles: [Tile]
     public let pointerSpeed: Double
     public let showsGain: Bool
@@ -51,6 +53,8 @@ public struct MenuBarModel: Codable, Equatable, Sendable {
         let mice = state.devices.filter { $0.kind == .mouse && config.isEnabled($0) }.count
         let keyboards = state.devices.filter { $0.kind == .keyboard && config.isEnabled($0) }.count
         devicesText = "\(mice) \(mice == 1 ? "mouse" : "mice") · \(keyboards) \(keyboards == 1 ? "keyboard" : "keyboards")"
+        let mouseName = state.devices.first { $0.key == state.activeMouseKey }?.name ?? "All Mice"
+        mouseScopeText = "Scroll and buttons: \(mouseName)"
 
         pointerSpeed = profile.pointer.speed
         showsGain = accelerationIsOff

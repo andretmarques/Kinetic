@@ -12,6 +12,14 @@
     <key>CFBundleShortVersionString</key><string>alpha-1.4</string>
     <key>CFBundleVersion</key><string>6</string>
     <key>CFBundleIconFile</key><string>AppIcon</string>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeRole</key><string>Viewer</string>
+            <key>CFBundleURLName</key><string>com.andremarques.kinetic.settings</string>
+            <key>CFBundleURLSchemes</key><array><string>kinetic</string></array>
+        </dict>
+    </array>
     <key>LSMinimumSystemVersion</key><string>26.0</string>
     <key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
     <key>NSHumanReadableCopyright</key><string>© 2026 André Marques</string>

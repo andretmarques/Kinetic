@@ -8,7 +8,7 @@ struct ScrollingView: View {
         let mouse = store.state.selectedMouseKey
 
         Form {
-            MouseProfileBanner()
+            MouseProfileBanner(showsActiveScope: true)
 
             Section {
                 Toggle(

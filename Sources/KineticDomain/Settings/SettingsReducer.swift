@@ -38,6 +38,9 @@ public struct SettingsState: Equatable, Sendable {
     public var highlightGeneration = 0
     public var detectedButtons: Set<Int> = []
     public var shortcutNames: [String] = []
+    public var canUndoSettings = false
+    public var dismissedActionFailure: ActionFailure?
+    public var updatePageRequests = 0
 
     public init(config: KineticConfig, status: AgentStatus) {
         self.config = config
@@ -50,6 +53,13 @@ public struct SettingsState: Equatable, Sendable {
 
     public var externalMice: [DeviceInfo] {
         status.devices.filter { $0.kind == .mouse && config.isEnabled($0) }
+    }
+
+    public var activeMouseKey: String { config.activeMouseProfileKey(devices: status.devices) }
+
+    public var actionFailure: ActionFailure? {
+        guard agentRunning, status.actionFailure != dismissedActionFailure else { return nil }
+        return status.actionFailure
     }
 
     public var externalKeyboards: [DeviceInfo] {
@@ -123,6 +133,8 @@ public enum SettingsIntent: Sendable {
     case buttonsScreenDisappeared
     case buttonPressed(Int)
     case highlightExpired(generation: Int)
+    case testButton(Int)
+    case dismissActionFailure
 
     case presentOnboarding
     case onboardingDismissed
@@ -141,6 +153,9 @@ public enum SettingsIntent: Sendable {
     case importSettings
     case imported(KineticConfig)
     case resetToDefaults
+    case undoSettings
+    case undoAvailabilityChanged(Bool)
+    case showUpdates
     case failed(String)
     case registrationFailed(String)
     case alertDismissed
@@ -162,9 +177,11 @@ public enum SettingsEffect: Equatable, Sendable {
     case startLearning
     case stopLearning
     case clearHighlight(generation: Int)
+    case testButton(Int, mouse: String)
     case exportSettings(KineticConfig)
     case importSettings
     case loadShortcutNames
+    case undoSettings
 }
 
 public enum SettingsReducer: Reducer {
@@ -226,6 +243,16 @@ public enum SettingsReducer: Reducer {
             if generation == state.highlightGeneration {
                 state.highlightedButton = nil
             }
+            return []
+
+        case let .testButton(button):
+            guard state.isListening, state.accessibilityGranted, !state.config.paused,
+                  button > 1, let action = state.mouse.buttons[String(button)],
+                  action != .none, action != .passThrough else { return [] }
+            return [.testButton(button, mouse: state.selectedMouseKey)]
+
+        case .dismissActionFailure:
+            state.dismissedActionFailure = state.status.actionFailure
             return []
 
         case .presentOnboarding:
@@ -290,6 +317,17 @@ public enum SettingsReducer: Reducer {
 
         case .resetToDefaults:
             return reduce(&state, .imported(KineticConfig()))
+
+        case .undoSettings:
+            return state.canUndoSettings ? [.undoSettings] : []
+
+        case let .undoAvailabilityChanged(available):
+            state.canUndoSettings = available
+            return []
+
+        case .showUpdates:
+            state.updatePageRequests += 1
+            return []
 
         case let .failed(message):
             state.alertMessage = message

@@ -3,17 +3,18 @@ import SwiftUI
 
 struct ButtonsView: View {
     @Environment(SettingsStore.self) private var store
+    @State private var armedClick: Int?
 
     var body: some View {
         let state = store.state
 
         Form {
-            MouseProfileBanner()
+            MouseProfileBanner(showsActiveScope: true)
 
             Section {
                 PressPrompt(button: state.highlightedButton, isListening: state.isListening)
             } footer: {
-                Text("While this screen is open, pressing a mouse button only identifies it. Its action won't run until you leave.")
+                Text("Press a mouse button to identify it, then use its test button to try the selected profile’s action here.")
                     .foregroundStyle(.secondary)
             }
 
@@ -22,13 +23,16 @@ struct ButtonsView: View {
                     ButtonRow(
                         button: button,
                         action: actionBinding(for: button),
-                        isHighlighted: state.highlightedButton == button
+                        isHighlighted: state.highlightedButton == button,
+                        canTest: state.isListening && state.accessibilityGranted && !state.config.paused,
+                        test: { test(button) }
                     )
                 }
             } header: {
                 Text("Buttons")
             } footer: {
-                Text("Left and right buttons can't be remapped. A button set to Default does what it normally does.")
+                Text(armedClick.map { "Move the pointer to where you want to test, then press \(MouseButtons.name($0)) once." }
+                     ?? "Left and right buttons can't be remapped. A button set to Default does what it normally does.")
                     .foregroundStyle(.secondary)
             }
 
@@ -50,6 +54,19 @@ struct ButtonsView: View {
         .onDisappear {
             store.send(.buttonsScreenDisappeared)
         }
+        .onChange(of: state.highlightGeneration) {
+            if armedClick == state.highlightedButton { armedClick = nil }
+        }
+        .task(id: armedClick) {
+            guard armedClick != nil else { return }
+            try? await Task.sleep(for: .seconds(8))
+            if !Task.isCancelled { armedClick = nil }
+        }
+    }
+
+    private func test(_ button: Int) {
+        if store.state.mouse.buttons[String(button)]?.isMouseClick == true { armedClick = button }
+        store.send(.testButton(button))
     }
 
     private var usesDesktopNumberAction: Bool {
@@ -101,10 +118,19 @@ private struct ButtonRow: View {
     let button: Int
     @Binding var action: KineticAction?
     let isHighlighted: Bool
+    let canTest: Bool
+    let test: () -> Void
 
     var body: some View {
         LabeledContent {
-            ActionPicker(selection: $action, defaultTitle: "Default")
+            HStack {
+                ActionPicker(selection: $action, defaultTitle: "Default")
+                if let action, action != .none, action != .passThrough {
+                    Button(action.isMouseClick ? "Test click" : "Run once", action: test)
+                        .disabled(!canTest)
+                        .help(canTest ? "Test \(action.title)" : "Resume Kinetic and grant its permissions to test actions.")
+                }
+            }
         } label: {
             HStack(spacing: 8) {
                 Circle()

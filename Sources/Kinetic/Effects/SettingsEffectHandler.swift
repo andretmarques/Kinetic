@@ -13,6 +13,7 @@ final class SettingsEffectHandler {
     private var observers: [NSObjectProtocol] = []
     private var pollTask: Task<Void, Never>?
     private var learnTask: Task<Void, Never>?
+    private var undo: (previous: KineticConfig, current: KineticConfig)?
 
     init(store: SettingsStore, repository: ConfigRepository) {
         self.store = store
@@ -50,18 +51,23 @@ final class SettingsEffectHandler {
             stopLearning()
         case let .clearHighlight(generation):
             clearHighlight(generation: generation)
+        case let .testButton(button, mouse):
+            AgentChannel.post(.testButtonRequested, payload: "\(button) \(mouse)")
         case let .exportSettings(config):
             export(config)
         case .importSettings:
             importSettings()
         case .loadShortcutNames:
             loadShortcutNames()
+        case .undoSettings:
+            undoSettings()
         }
     }
 
     private func startObserving() {
-        observe(.configChanged) { [repository] store, _ in
-            store.send(.configLoaded(repository.loadConfig()))
+        observe(.configChanged) { [weak self] _, _ in
+            guard let self else { return }
+            loadConfig(repository.loadConfig())
         }
         observe(.statusChanged) { [repository] store, _ in
             store.send(.statusLoaded(repository.loadStatus()))
@@ -100,11 +106,38 @@ final class SettingsEffectHandler {
 
     private func persist(_ edit: ConfigEdit) {
         do {
-            let config = try repository.update(edit)
+            let change = try repository.updateRecordingPrevious(edit)
+            // Login registration is managed separately by macOS and isn't part of settings undo.
+            if change.previous != change.current, change.previous.agentEnabled == change.current.agentEnabled {
+                undo = change
+            }
+            loadConfig(change.current)
             AgentChannel.post(.configChanged)
-            store.send(.configLoaded(config))
         } catch {
+            loadConfig(repository.loadConfig())
             store.send(.failed("Kinetic couldn't save your settings: \(error.localizedDescription)"))
+        }
+    }
+
+    private func loadConfig(_ config: KineticConfig) {
+        if undo?.current != config { undo = nil }
+        store.send(.configLoaded(config))
+        store.send(.undoAvailabilityChanged(undo != nil))
+    }
+
+    private func undoSettings() {
+        guard let undo else { return }
+        do {
+            guard let restored = try repository.restore(undo.previous, ifCurrent: undo.current) else {
+                loadConfig(repository.loadConfig())
+                store.send(.failed("Settings changed outside this window. Review the current settings before making another change."))
+                return
+            }
+            self.undo = nil
+            loadConfig(restored)
+            AgentChannel.post(.configChanged)
+        } catch {
+            store.send(.failed("Kinetic couldn't undo the change: \(error.localizedDescription)"))
         }
     }
 

@@ -7,12 +7,19 @@ import os
 /// Owns the CGEventTap on its own thread, so work on the main thread can never stall input.
 /// Every decision is made by `InputRouter`; this class only translates to and from CGEvent.
 final class EventTap: @unchecked Sendable {
+    private struct ClickTest {
+        let button: Int
+        let action: KineticAction
+        let expires: TimeInterval
+    }
+
     private struct Shared {
         var rules = InputRules()
         var learnUntil: TimeInterval = 0
         var isActive = false
         var isLocked = false
         var tap: CFMachPort?
+        var clickTest: ClickTest?
     }
 
     private static let learnLease: TimeInterval = 2.5
@@ -42,6 +49,15 @@ final class EventTap: @unchecked Sendable {
         shared.withLock { $0.isLocked }
     }
 
+    var isLearning: Bool {
+        shared.withLock { $0.learnUntil > ProcessInfo.processInfo.systemUptime }
+    }
+
+    func armClickTest(button: Int, action: KineticAction) {
+        let expires = ProcessInfo.processInfo.systemUptime + 8
+        shared.withLock { $0.clickTest = ClickTest(button: button, action: action, expires: expires) }
+    }
+
     func start() {
         let thread = Thread { [self] in
             run()
@@ -54,6 +70,7 @@ final class EventTap: @unchecked Sendable {
     func update(rules: InputRules) {
         let lockCleared = shared.withLock { state in
             state.rules = rules
+            state.clickTest = nil
             let cleared = state.isLocked && rules.activeSubstitute == nil
             if cleared {
                 state.isLocked = false
@@ -71,7 +88,10 @@ final class EventTap: @unchecked Sendable {
     }
 
     func stopLearnMode() {
-        shared.withLock { $0.learnUntil = 0 }
+        shared.withLock {
+            $0.learnUntil = 0
+            $0.clickTest = nil
+        }
     }
 
     func reviveIfDisabled() {
@@ -167,6 +187,13 @@ final class EventTap: @unchecked Sendable {
 
     private func handleButton(_ event: CGEvent, phase: ButtonPhase, context: InputContext) -> Unmanaged<CGEvent>? {
         let button = Int(event.getIntegerValueField(.mouseEventButtonNumber))
+        var context = context
+        if case .down = phase, context.isLearning, context.rules.isEnabled,
+           let action = takeClickTest(button: button) {
+            context.isLearning = false
+            context.rules.buttonActions[button] = action
+            perform(.reportButton(button), location: nil)
+        }
         let (route, command) = router.routeButton(button, phase: phase, context: context)
         perform(command, location: event.location)
 
@@ -186,6 +213,14 @@ final class EventTap: @unchecked Sendable {
             event.setIntegerValueField(.mouseEventButtonNumber, value: 1)
         }
         return Unmanaged.passUnretained(event)
+    }
+
+    private func takeClickTest(button: Int) -> KineticAction? {
+        shared.withLock { state in
+            guard let test = state.clickTest, test.button == button else { return nil }
+            state.clickTest = nil
+            return test.expires > ProcessInfo.processInfo.systemUptime ? test.action : nil
+        }
     }
 
     private func handleKey(_ event: CGEvent, isDown: Bool, context: InputContext) -> Unmanaged<CGEvent>? {

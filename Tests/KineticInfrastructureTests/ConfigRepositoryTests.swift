@@ -28,6 +28,24 @@ import Testing
         #expect(config.keyboard.fKeyMode == .standard)
     }
 
+    @Test func undoRestoresTheWholePreviousSetup() throws {
+        let repository = makeRepository()
+        try repository.update(.setButtonAction(mouse: KineticConfig.allMiceKey, button: 4, .back))
+        let reset = try repository.updateRecordingPrevious(.replaceAll(KineticConfig()))
+        let restored = try repository.restore(reset.previous, ifCurrent: reset.current)
+        #expect(restored?.mouseProfile(for: nil).buttons["4"] == .back)
+        #expect(repository.loadConfig() == reset.previous)
+    }
+
+    @Test func undoCannotOverwriteAnEditFromTheAgent() throws {
+        let repository = makeRepository()
+        let edit = try repository.updateRecordingPrevious(.setPaused(true))
+        try repository.update(.setFKeyMode(.standard))
+        #expect(try repository.restore(edit.previous, ifCurrent: edit.current) == nil)
+        #expect(repository.loadConfig().paused)
+        #expect(repository.loadConfig().keyboard.fKeyMode == .standard)
+    }
+
     @Test func concurrentEditsAreAllKept() async throws {
         let repository = makeRepository()
         let keys = (0..<200).map { "keyboard:\($0)" }

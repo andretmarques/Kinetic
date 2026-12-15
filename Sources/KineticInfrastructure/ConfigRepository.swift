@@ -48,11 +48,25 @@ public struct ConfigRepository: Sendable {
 
     @discardableResult
     public func update(_ edit: ConfigEdit) throws -> KineticConfig {
+        try updateRecordingPrevious(edit).current
+    }
+
+    public func updateRecordingPrevious(_ edit: ConfigEdit) throws -> (previous: KineticConfig, current: KineticConfig) {
         try withExclusiveLock {
-            var config = loadConfig()
+            let previous = loadConfig()
+            var config = previous
             edit.apply(to: &config)
             try Self.encoder.encode(config).write(to: configURL, options: .atomic)
-            return config
+            return (previous, config)
+        }
+    }
+
+    /// An undo must never overwrite a change that the agent saved after the edit.
+    public func restore(_ previous: KineticConfig, ifCurrent expected: KineticConfig) throws -> KineticConfig? {
+        try withExclusiveLock {
+            guard loadConfig() == expected else { return nil }
+            try Self.encoder.encode(previous).write(to: configURL, options: .atomic)
+            return previous
         }
     }
 

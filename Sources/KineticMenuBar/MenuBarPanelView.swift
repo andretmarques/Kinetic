@@ -6,7 +6,7 @@ final class MenuBarPanelView: NSView {
         static let padding: CGFloat = 16
         static let tileSize: CGFloat = 92
         static let gap: CGFloat = 10
-        static let headerHeight: CGFloat = 20
+        static let headerHeight: CGFloat = 44
         static let headerGap: CGFloat = 14
         static let columns = 3
         static let rows = 2
@@ -28,6 +28,7 @@ final class MenuBarPanelView: NSView {
     private let healthDot = NSView()
     private let statusLabel = NSTextField(labelWithString: "")
     private let devicesLabel = NSTextField(labelWithString: "")
+    private let mouseScopeButton = NSButton(title: "", target: nil, action: nil)
     private let speedTitle = NSTextField(labelWithString: "Pointer Speed")
     private let speedValue = NSTextField(labelWithString: "")
     private let speedSlider = NSSlider(value: 10, minValue: 1, maxValue: 20, target: nil, action: nil)
@@ -50,6 +51,8 @@ final class MenuBarPanelView: NSView {
         self.model = model
         statusLabel.stringValue = model.statusText
         devicesLabel.stringValue = model.devicesText
+        mouseScopeButton.title = model.mouseScopeText
+        mouseScopeButton.toolTip = "Edit the active scroll and button settings"
         healthDot.layer?.backgroundColor = model.health.color.cgColor
 
         if NSApp.currentEvent?.type != .leftMouseDragged {
@@ -75,7 +78,7 @@ final class MenuBarPanelView: NSView {
         addSubview(healthDot)
 
         statusLabel.font = .systemFont(ofSize: 13, weight: .semibold)
-        statusLabel.frame = NSRect(x: Layout.padding + 15, y: Layout.padding, width: 150, height: Layout.headerHeight)
+        statusLabel.frame = NSRect(x: Layout.padding + 15, y: Layout.padding, width: 150, height: 20)
         addSubview(statusLabel)
 
         let devicesX = Layout.padding + 165
@@ -90,6 +93,20 @@ final class MenuBarPanelView: NSView {
             height: 16
         )
         addSubview(devicesLabel)
+
+        mouseScopeButton.isBordered = false
+        mouseScopeButton.alignment = .left
+        mouseScopeButton.font = .systemFont(ofSize: 12)
+        mouseScopeButton.cell?.lineBreakMode = .byTruncatingTail
+        mouseScopeButton.target = self
+        mouseScopeButton.action = #selector(openMouseScope)
+        mouseScopeButton.frame = NSRect(x: Layout.padding, y: Layout.padding + 24, width: Self.size.width - 2 * Layout.padding, height: 20)
+        addSubview(mouseScopeButton)
+    }
+
+    @objc private func openMouseScope() {
+        onCommand?(.openActiveMouseSettings)
+        onClose?()
     }
 
     private func setUpSpeedRow() {

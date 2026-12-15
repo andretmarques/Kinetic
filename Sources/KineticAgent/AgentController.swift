@@ -52,6 +52,9 @@ final class AgentController {
     }
 
     private func start() {
+        actions.onFailure = { [weak self] failure in
+            Task { @MainActor in self?.store.send(.actionFailed(failure)) }
+        }
         menuBar?.start { [weak self] command in
             self?.store.send(.menu(command))
         }
@@ -157,6 +160,8 @@ final class AgentController {
             observeStatus()
         case .openSettings:
             openSettingsApp()
+        case .openActiveMouseSettings:
+            openSettingsApp(activeButtons: true)
         case .relaunch:
             relaunch()
         case .stop:
@@ -193,6 +198,27 @@ final class AgentController {
         }
         observe(.learnStop) { controller, _ in
             controller.tap.stopLearnMode()
+        }
+        observe(.testButtonRequested) { controller, payload in
+            controller.testButton(payload)
+        }
+    }
+
+    private func testButton(_ payload: String?) {
+        guard tap.isLearning, tap.isActive, AXIsProcessTrusted(),
+              let fields = payload?.split(separator: " ", maxSplits: 1), fields.count == 2,
+              let button = Int(fields[0]), button > 1 else { return }
+        let mouse = String(fields[1])
+        let config = repository.loadConfig()
+        guard !config.paused, !config.hiddenDevices.contains(mouse),
+              mouse == KineticConfig.allMiceKey || config.mice[mouse] != nil
+                  || store.state.devices.contains(where: { $0.kind == .mouse && $0.key == mouse }),
+              let action = config.mouseProfile(for: mouse).buttons[String(button)],
+              action != .none, action != .passThrough else { return }
+        if action.isMouseClick {
+            tap.armClickTest(button: button, action: action)
+        } else {
+            actions.run(action, at: nil)
         }
     }
 
@@ -240,12 +266,16 @@ final class AgentController {
         }
     }
 
-    private func openSettingsApp() {
+    private func openSettingsApp(activeButtons: Bool = false) {
         let enclosingApp = Bundle.main.bundleURL
             .deletingLastPathComponent()
             .deletingLastPathComponent()
             .deletingLastPathComponent()
             .deletingLastPathComponent()
-        SystemOpener.open(path: enclosingApp.path)
+        if activeButtons {
+            SystemOpener.open(url: KineticIdentifiers.activeButtonsURL, withApplicationAt: enclosingApp.path)
+        } else {
+            SystemOpener.open(path: enclosingApp.path)
+        }
     }
 }

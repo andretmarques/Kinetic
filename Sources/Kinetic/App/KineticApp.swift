@@ -8,6 +8,7 @@ struct KineticApp: App {
     @NSApplicationDelegateAdaptor(KineticAppDelegate.self) private var appDelegate
     @State private var store: SettingsStore
     @State private var effects: SettingsEffectHandler
+    @State private var releases = ReleaseChecker()
 
     init() {
         let repository = ConfigRepository()
@@ -24,7 +25,9 @@ struct KineticApp: App {
         Window("Kinetic", id: "main") {
             RootView()
                 .environment(store)
+                .environment(releases)
                 .frame(minWidth: 760, minHeight: 520)
+                .task { await releases.check() }
         }
         .windowResizability(.contentMinSize)
         .defaultSize(width: 860, height: 620)
@@ -35,6 +38,10 @@ struct KineticApp: App {
                     store.send(.reapply)
                 }
                 .keyboardShortcut("r", modifiers: [.command, .shift])
+                Button("Check for Updates…") {
+                    store.send(.showUpdates)
+                    Task { await releases.check() }
+                }
             }
         }
     }

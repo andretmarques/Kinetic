@@ -8,6 +8,20 @@ import Testing
         SettingsState(config: config, status: AgentStatus(devices: devices))
     }
 
+    @Test func testButtonUsesTheEditedProfileAndRespectsPause() {
+        var state = makeState(devices: [mouse])
+        state.agentRunning = true
+        state.status.eventTapActive = true
+        state.status.accessibilityGranted = true
+        state.selectedMouseKey = mouse.key
+        ConfigEdit.setButtonAction(mouse: mouse.key, button: 4, .back).apply(to: &state.config)
+
+        #expect(SettingsReducer.reduce(&state, .testButton(4)) == [.testButton(4, mouse: mouse.key)])
+        #expect(SettingsReducer.reduce(&state, .testButton(1)).isEmpty)
+        state.config.paused = true
+        #expect(SettingsReducer.reduce(&state, .testButton(4)).isEmpty)
+    }
+
     @Test func setupAsksForPermissionsInOrderOnceTheAgentRuns() {
         var state = makeState()
         #expect(state.nextPermissionToRequest == nil)

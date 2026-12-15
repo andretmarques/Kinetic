@@ -6,6 +6,7 @@ public struct AgentState: Equatable, Sendable {
     public var tapActive = false
     public var fnLocked = false
     public var secureInputOn = false
+    public var actionFailure: ActionFailure?
     public var publishedStatus: AgentStatus?
 
     public init(config: KineticConfig) {
@@ -19,7 +20,8 @@ public struct AgentState: Equatable, Sendable {
             inputMonitoringGranted: inputMonitoringGranted,
             devices: devices,
             fnLocked: fnLocked,
-            secureInputOn: secureInputOn
+            secureInputOn: secureInputOn,
+            actionFailure: actionFailure
         )
     }
 
@@ -46,6 +48,7 @@ public enum AgentIntent: Sendable {
     case reapplyRequested
     case statusObserved(accessibility: Bool, inputMonitoring: Bool, tapActive: Bool, fnLocked: Bool, secureInputOn: Bool)
     case permissionRequested(Permission)
+    case actionFailed(ActionFailure)
     case appRemoved
     case menu(MenuBarCommand)
 }
@@ -58,6 +61,7 @@ public enum AgentEffect: Equatable, Sendable {
     case renderMenu
     case requestPermission(Permission)
     case openSettings
+    case openActiveMouseSettings
     case relaunch
     case stop
     case quit
@@ -100,6 +104,10 @@ public enum AgentReducer: Reducer {
         case let .permissionRequested(permission):
             return [.requestPermission(permission)]
 
+        case let .actionFailed(failure):
+            state.actionFailure = failure
+            return publishIfChanged(&state)
+
         case .appRemoved:
             return [.stop]
 
@@ -129,6 +137,8 @@ public enum AgentReducer: Reducer {
             return edit(&state, state.pointerMouseKeys.map { .setPointerSpeed(mouse: $0, speed) })
         case .openSettings:
             return [.openSettings]
+        case .openActiveMouseSettings:
+            return [.openActiveMouseSettings]
         case .quit:
             return [.quit]
         }
