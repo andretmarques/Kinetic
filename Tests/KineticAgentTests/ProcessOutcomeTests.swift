@@ -116,3 +116,50 @@ struct ProcessOutcomeTests {
         ])
     }
 }
+
+extension ProcessOutcomeTests {
+    @Test(.timeLimit(.minutes(1))) func shortcutDeadlineBeforeExit() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let tool = directory.appendingPathComponent("tool")
+        let started = directory.appendingPathComponent("started")
+        let exited = directory.appendingPathComponent("exited")
+        try """
+        #!/bin/sh
+        cd "$(dirname "$0")" || exit 99
+        case "$2" in
+            "Ignore TERM")
+                trap '' TERM
+                printf '%s\\n' "$$" > started
+                /bin/sleep 4
+                : > exited
+                exit 0 ;;
+            "Next")
+                test -f exited && ! kill -0 "$(cat started)" 2>/dev/null && exit 0
+                exit 97 ;;
+        esac
+        exit 98
+        """.write(to: tool, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: tool.path)
+
+        let runner = ShortcutRunner(executable: tool, timeout: 2)
+        var results: [ActionOutcome] = []
+        let launch = ContinuousClock.now
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            runner.run("Ignore TERM") {
+                results.append($0)
+                #expect(ContinuousClock.now - launch >= .seconds(2))
+                #expect(FileManager.default.fileExists(atPath: started.path))
+                #expect(!FileManager.default.fileExists(atPath: exited.path))
+            }
+            runner.run("Next") {
+                results.append($0)
+                continuation.resume()
+            }
+        }
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(results == [.failed(.shortcutTimedOut), .sent])
+    }
+}

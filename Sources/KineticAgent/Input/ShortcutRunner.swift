@@ -32,6 +32,7 @@ final class ShortcutRunner: @unchecked Sendable {
                 timedOut.withLock { expired in
                     guard process.isRunning else { return }
                     expired = true
+                    DispatchQueue.main.async { completion(.failed(.shortcutTimedOut)) }
                     process.terminate()
                 }
             }
@@ -39,10 +40,9 @@ final class ShortcutRunner: @unchecked Sendable {
             process.waitUntilExit()
             terminator.cancel()
 
+            guard !timedOut.withLock({ $0 }) else { return }
             let outcome: ActionOutcome
-            if timedOut.withLock({ $0 }) {
-                outcome = .failed(.shortcutTimedOut)
-            } else if process.terminationReason == .exit && process.terminationStatus == 0 {
+            if process.terminationReason == .exit && process.terminationStatus == 0 {
                 outcome = .sent
             } else {
                 outcome = .failed(.shortcutFailed)

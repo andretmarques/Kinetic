@@ -52,6 +52,11 @@ extension SymbolicHotkeyBindingTests {
         }
         #expect(try parse(["value": standard]) == nil)
 
+        for type: Any in [false, 0, "", "unknown"] {
+            let value: [String: Any] = ["type": type, "parameters": [65535, 19, 2359296]]
+            #expect(try parse(["enabled": true, "value": value]) == nil)
+        }
+
         for parameters: [Any] in [[true, 19, 0], [65535, 19.0, 0], [65535, false, 0],
                                   [65535, 19, 0.0], [65535, 19, -1], [65535, 19], [65535, 65535, 0]] {
             #expect(try parse(["enabled": true, "value": ["parameters": parameters]]) == nil)

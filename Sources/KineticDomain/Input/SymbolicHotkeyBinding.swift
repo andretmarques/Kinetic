@@ -32,12 +32,14 @@ public enum SymbolicHotkeyBinding: Equatable, Sendable {
         let parameters = rawParameters.compactMap(Self.integer)
         guard parameters.count == rawParameters.count else { return nil }
 
-        if value["type"] as? String == "modifier" {
+        let type = value["type"]
+        if type as? String == "modifier" {
             guard let mask = parameters.first, mask >= 0,
                   let keyCode = Self.modifierKeyCode(mask: mask) else { return nil }
             self = .doubleTap(keyCode: keyCode, mask: UInt64(mask))
             return
         }
+        guard type == nil || type as? String == "standard" else { return nil }
         guard parameters.count >= 3, (0..<0xFFFF).contains(parameters[1]), parameters[2] >= 0 else {
             return nil
         }

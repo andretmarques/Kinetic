@@ -35,6 +35,12 @@ struct ActionRunnerTests {
         #expect(results.suffix(2) == [.failed(.desktopUnavailable(2)), .failed(.desktopUnavailable(2))])
 
         fixture.events.removeAll()
+        fixture.entries["119"] = ["enabled": true, "value": ["type": false, "parameters": [65535, 19, 262144]]]
+        runner.run(.desktop(2), at: nil) { results.append($0) }
+        #expect(results.last == .failed(.desktopUnavailable(2)))
+        #expect(fixture.events.isEmpty)
+
+        fixture.events.removeAll()
         fixture.bind("118", key: 18)
         fixture.bind("133", key: 23)
         runner.run(.desktop(1), at: nil) { results.append($0) }
