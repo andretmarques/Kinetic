@@ -215,6 +215,36 @@ import Testing
         #expect(state.banner == .turnedOff)
     }
 
+    @Test func startupOffObservations() {
+        var config = KineticConfig()
+        config.agentEnabled = false
+        var state = makeState(config: config)
+        state.status.eventTapActive = true
+        let saved = state.snapshot
+
+        for registration in [AgentRegistration.enabled, .requiresApproval, .unavailable, .notRegistered] {
+            for running in [true, false] {
+                let observation = SettingsIntent.agentObserved(isRunning: running, registration: registration)
+                for _ in 0..<4 {
+                    #expect(SettingsReducer.reduce(&state, observation).isEmpty)
+                }
+                #expect(state.registration == registration)
+                #expect(state.agentRunning == running)
+                #expect(state.isListening == running)
+                #expect(state.health == (running ? .active : .notRunning))
+                if registration == .notRegistered && !running {
+                    #expect(state.banner == .turnedOff)
+                } else {
+                    #expect(state.banner == .startupOff(registration))
+                    #expect(SettingsReducer.reduce(&state, .openLoginItems) == [.openLoginItems])
+                }
+                #expect(!state.isAgentEnabled && !state.allowsAutomaticAgentStart)
+                #expect(state.recovery.downPolls == 0)
+                #expect(state.snapshot == saved)
+            }
+        }
+    }
+
     @Test func editsChangeStateAndArePersisted() {
         var state = makeState()
         let effects = SettingsReducer.reduce(&state, .edit(.setPaused(true)))

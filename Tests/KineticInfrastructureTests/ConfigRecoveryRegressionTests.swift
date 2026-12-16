@@ -115,7 +115,7 @@ extension KineticConfig {
         #expect(try Data(contentsOf: repository.directory.appendingPathComponent("config.corrupt.json")) == damaged)
     }
 
-    @Test func corruptEditKeepsLoginOff() throws {
+    @Test(arguments: [false, true]) func corruptEditKeepsLoginOff(running: Bool) throws {
         let repository = makeRepository()
         defer { try? FileManager.default.removeItem(at: repository.directory) }
         let file = repository.directory.appendingPathComponent("config.json")
@@ -131,6 +131,8 @@ extension KineticConfig {
         _ = SettingsReducer.reduce(&state, .configReadFailed(nil))
         #expect(!state.configAvailable)
 
+        let poll = SettingsIntent.agentObserved(isRunning: running, registration: running ? .enabled : .notRegistered)
+        #expect(SettingsReducer.reduce(&state, poll).isEmpty)
         let change = ConfigChange.edit(.setPaused(true))
         let result = try repository.commit(change)
         let saved = result.snapshot
@@ -139,7 +141,14 @@ extension KineticConfig {
         #expect(!saved.config.agentEnabled)
         #expect(SettingsReducer.reduce(&state, .committed(saved, change: change)).isEmpty)
         #expect(state.configAvailable && state.snapshot == saved)
+        let expectedBanner: SettingsBanner = running ? .startupOff(.enabled) : .turnedOff
+        #expect(state.banner == expectedBanner)
         #expect(SettingsReducer.reduce(&state, .configLoaded(saved.config, history: saved.history)).isEmpty)
+        #expect(state.banner == expectedBanner)
+        #expect(SettingsReducer.reduce(&state, poll).isEmpty)
+        #expect(state.agentRunning == running)
+        #expect(!state.isAgentEnabled && !state.allowsAutomaticAgentStart)
+        #expect(state.snapshot == saved)
         let peer = ConfigRepository(directory: repository.directory)
         #expect(try peer.loadSnapshot() == saved)
         #expect(try Data(contentsOf: backup) == damaged)
@@ -170,6 +179,14 @@ extension KineticConfig {
                     #expect(SettingsReducer.reduce(&state, .agentObserved(isRunning: false, registration: registration)).isEmpty)
                 }
             }
+            #expect(state.banner == .startupOff(.enabled))
+            #expect(SettingsReducer.reduce(&state, .agentObserved(isRunning: true, registration: .enabled)).isEmpty)
+            #expect(state.agentRunning)
+            #expect(state.banner == .startupOff(.enabled))
+            #expect(!state.isAgentEnabled && !state.allowsAutomaticAgentStart)
+            #expect(state.snapshot == snapshot)
+            #expect(!FileManager.default.fileExists(atPath: file.path))
+            #expect(try Data(contentsOf: backup) == damaged)
         }
 
         let result = try peer.commit(.menu([.setPaused(true)]))

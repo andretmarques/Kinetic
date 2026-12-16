@@ -24,6 +24,7 @@ public enum AgentRegistration: Equatable, Sendable {
 }
 
 public enum SettingsBanner: Equatable, Sendable {
+    case startupOff(AgentRegistration)
     case turnedOff, needsLoginItemApproval, notRunning, needsPermissions
 }
 
@@ -135,7 +136,9 @@ public struct SettingsState: Equatable, Sendable {
     }
 
     public var banner: SettingsBanner? {
-        if !config.agentEnabled { return .turnedOff }
+        if !config.agentEnabled {
+            return !agentRunning && registration == .notRegistered ? .turnedOff : .startupOff(registration)
+        }
         if registration == .requiresApproval { return .needsLoginItemApproval }
         if !agentRunning { return .notRunning }
         if !isListening || !accessibilityGranted { return .needsPermissions }

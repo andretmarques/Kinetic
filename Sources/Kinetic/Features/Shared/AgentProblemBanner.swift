@@ -28,6 +28,10 @@ private extension SettingsBanner {
     var message: String {
         switch self {
         case .turnedOff: "Kinetic is turned off, so your mouse and keyboard are as macOS has them."
+        case .startupOff(.enabled): "Kinetic’s startup setting is off. Its login item is still enabled."
+        case .startupOff(.requiresApproval): "Kinetic’s startup setting is off. Its login item needs approval."
+        case .startupOff(.notRegistered): "Kinetic Agent is running. Startup is off."
+        case .startupOff(.unavailable): "Kinetic’s startup setting is off. Login item status is unavailable."
         case .needsLoginItemApproval: "Kinetic Agent is turned off in Login Items, so nothing is being applied."
         case .notRunning: "Kinetic Agent isn't running, so nothing is being applied."
         case .needsPermissions: "Kinetic Agent still needs permission before mouse buttons, scrolling and F-keys work."
@@ -37,7 +41,7 @@ private extension SettingsBanner {
     var actionTitle: String {
         switch self {
         case .turnedOff: "Turn On"
-        case .needsLoginItemApproval: "Open Login Items"
+        case .startupOff, .needsLoginItemApproval: "Open Login Items"
         case .notRunning: "Start Agent"
         case .needsPermissions: "Show Me"
         }
@@ -46,7 +50,7 @@ private extension SettingsBanner {
     var intent: SettingsIntent {
         switch self {
         case .turnedOff: .setAgentEnabled(true)
-        case .needsLoginItemApproval: .openLoginItems
+        case .startupOff, .needsLoginItemApproval: .openLoginItems
         case .notRunning: .restartAgent
         case .needsPermissions: .presentOnboarding
         }

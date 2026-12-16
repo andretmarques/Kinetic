@@ -55,7 +55,7 @@ struct GeneralView: View {
                 }
             }
             Toggle(
-                "Keep Kinetic on, including after login",
+                "Keep Kinetic on (startup preference)",
                 isOn: store.binding(\.isAgentEnabled) { .setAgentEnabled($0) }
             )
             Toggle(
