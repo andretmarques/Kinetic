@@ -80,28 +80,29 @@ public final class KeyMapper: Sendable {
             let previous = state.claims[key]
             guard previous != nil || !wanted.isEmpty,
                   let rows = Self.snapshot(service), service.identity() == identity else { continue }
-            let claims = (previous?.owned ?? []) + (previous?.pending ?? [])
-            let owned = rows.filter { claims.contains($0) }
-            let foreign = rows.filter { !claims.contains($0) }
+            let owned = rows.filter { previous?.owned.contains($0) == true }
+            let pending = rows.filter { previous?.pending.contains($0) == true }
+            let foreign = rows.filter { !owned.contains($0) }
             let occupied = Set(foreign.compactMap { $0[Self.source] })
             let additions = wanted.filter { !occupied.contains($0.source) }
                 .map { [Self.source: $0.source, Self.destination: $0.destination] }
             let target = foreign + additions
+            var confirmed = owned
             if Set(target) != Set(rows) {
-                // Both sides of an interrupted write can be reconciled against the next valid snapshot.
-                state.claims[key] = Claim(owned: owned, pending: additions.filter { !owned.contains($0) })
+                let staged = additions.filter { !owned.contains($0) }
+                state.claims[key] = Claim(owned: owned, pending: pending + staged)
                 try ConfigRepository.writeAtomically(state, to: journal)
-                guard Self.snapshot(service) == rows, service.identity() == identity else {
-                    state.claims[key] = previous
-                    try ConfigRepository.writeAtomically(state, to: journal)
-                    continue
+                if Self.snapshot(service) == rows, service.identity() == identity, service.write(target) {
+                    // An unverified write leaves the staged journal intact.
+                    guard let result = Self.snapshot(service), service.identity() == identity,
+                          Set(result) == Set(target) else { continue }
+                    confirmed = additions
                 }
-                guard service.write(target), let result = Self.snapshot(service),
-                      service.identity() == identity, Set(result) == Set(target) else { continue }
             }
-            let confirmed = additions.isEmpty ? nil : Claim(owned: additions)
-            if state.claims[key] != confirmed {
-                state.claims[key] = confirmed
+            // Matching pending rows may have come from another writer.
+            let claim = confirmed.isEmpty && pending.isEmpty ? nil : Claim(owned: confirmed, pending: pending)
+            if state.claims[key] != claim {
+                state.claims[key] = claim
                 try ConfigRepository.writeAtomically(state, to: journal)
             }
         }

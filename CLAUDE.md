@@ -18,7 +18,7 @@ A macOS 26 app that makes a PC mouse and keyboard feel native on the Mac ([READM
 | `ReleaseNotes/` | One file per release, named after its version (the tag without a leading `v`) | [ReleaseNotes](ReleaseNotes) |
 | CI | Verifies pull requests into `dev` and pushes to `dev` | [.github/workflows/build.yml](.github/workflows/build.yml) |
 
-The agent’s [keyboard mapper](Sources/KineticInfrastructure/KeyMapper.swift) handles all of Kinetic’s per-service HID key map writes on one queue. The `keyboard-claims.json` file beside the config tracks the mapper’s additions by service for the current macOS boot.
+The agent’s [keyboard mapper](Sources/KineticInfrastructure/KeyMapper.swift) handles all of Kinetic’s per-service HID key map writes on one queue. The `keyboard-claims.json` file beside the config tracks confirmed and pending additions by service for the current macOS boot. The mapper confirms new additions after a successful write and matching readback on the same service. Cleanup uses only confirmed entries. A matching pending entry can stay until the service resets.
 
 ## Commands
 

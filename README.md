@@ -52,7 +52,7 @@ Switching to a Mac shouldn't mean buying a new mouse and keyboard, or relearning
 | The key beside the space bar being the one you reach for | That's Alt, but a Mac expects ⌘ there | Swap Alt and Win, and ⌘ sits where a Mac keyboard has it |
 | Media and brightness on the top row | F-keys that do little or nothing | Brightness, Mission Control, Spotlight, media and volume |
 
-There are no drivers to install. Your trackpad and your Mac's built-in key layout stay as they are. Pause Kinetic to stop its mouse changes and remove the keyboard mappings it added.
+There are no drivers to install. Your trackpad and your Mac's built-in key layout stay as they are. Pause Kinetic to stop its mouse changes and remove its confirmed keyboard mappings.
 
 **The one habit to change:** Kinetic doesn't move Ctrl. On a Mac, most shortcuts use ⌘ instead of Ctrl, so with the swap on, your thumb does the work:
 
@@ -121,7 +121,7 @@ Click any key in the grid to give it a different action. F-key settings apply to
 
 For remaps applied directly to a keyboard, an existing mapping for the same key takes precedence. The Alt and Win swap can apply to some keys while others keep their existing mappings. Kinetic can add a mapping once its key is free, such as after a reconnect that resets the keyboard’s map. If macOS cannot report the current mappings, Kinetic leaves them alone.
 
-Pausing, hiding a keyboard or quitting removes only Kinetic's additions that still match. Mappings left by older versions can stay until the keyboard resets or the Mac restarts.
+Pausing, hiding a keyboard or quitting removes only Kinetic’s confirmed mappings that still match the keyboard’s current map. Unverified changes and mappings left by older versions can stay until the keyboard resets or the Mac restarts.
 
 **Need a real F5?** A PC keyboard's Fn key never reaches macOS, so hold **Right Control** to get the other mode, or choose a different key under **Hold for the other mode**. Double-tap that key to flip the mode until you double-tap it again, pause Kinetic, or the Mac-F-key keyboard disconnects. You can also make standard F1–F12 the default under **F-keys do**.
 

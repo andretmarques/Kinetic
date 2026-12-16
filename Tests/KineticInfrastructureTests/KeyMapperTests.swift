@@ -286,42 +286,126 @@ import Testing
         #expect(unaffected.rows.contains(f11))
     }
 
-    @Test func recoversAfterRestart() throws {
-        for reachedProperty in [false, true] {
-            let service = Service(11, [aToB])
-            let fixture = try Fixture([service])
-            let mapper = fixture.mapper()
-            var config = config()
-            apply(mapper, config)
-            mapper.drain()
-            let oldRows = service.rows
-            let updatedF11 = Self.row(0x7_0000_0044, 0xC_0000_00E2)
-            let journal = fixture.directory.appendingPathComponent("keyboard-claims.json")
-            let previousJournal = try Data(contentsOf: journal)
-            let staged = Mutex<Data?>(nil)
-            service.storage.withLock { state in
-                state.beforeWrite = { staged.withLock { $0 = try? Data(contentsOf: journal) } }
-                state.nextWrite = reachedProperty ? .accept : .reject
-                state.reads = [.rows(oldRows), .rows(oldRows), .nilValue]
-            }
-            config.keyboard.fKeyOverrides["11"] = .mute
-            apply(mapper, config)
-            mapper.drain()
-            let stagedJournal = try #require(staged.withLock { $0 })
-            #expect(stagedJournal != previousJournal)
-            #expect(try Data(contentsOf: journal) == stagedJournal)
-            #expect(service.rows.contains(reachedProperty ? updatedF11 : f11))
+    @Test func rejectedWritePreservesIdenticalForeignMapping() throws {
+        let service = Service(11, [aToB])
+        let fixture = try Fixture([service])
+        let mapper = fixture.mapper()
+        apply(mapper, config(), locked: true)
+        mapper.drain()
+        try #require(service.rows.contains(altToWin))
+        try #require(!service.rows.contains(f11))
+        let journal = fixture.directory.appendingPathComponent("keyboard-claims.json")
+        let previousJournal = try Data(contentsOf: journal)
 
-            service.storage.withLock { state in
-                state.reads = []
-                state.nextWrite = .reject
-            }
-            fixture.mapper().restore()
-            #expect(service.rows.count == 13)
-            fixture.mapper().restore()
-            #expect(service.rows == [aToB])
+        service.storage.withLock { $0.nextWrite = .reject }
+        apply(mapper, config())
+        mapper.drain()
+        try #require(service.attempts.count == 2)
+        try #require(!service.rows.contains(f11))
+        #expect(try Data(contentsOf: journal) == previousJournal)
+
+        service.storage.withLock { $0.rows.append(f11) }
+        fixture.mapper().restore()
+        #expect(service.rows == [aToB, f11])
+    }
+
+    @Test func driftDoesNotReviveDisprovedClaim() throws {
+        let service = Service(11, [aToB])
+        let fixture = try Fixture([service])
+        let mapper = fixture.mapper()
+        apply(mapper, config())
+        mapper.drain()
+        try #require(service.rows.contains(f11))
+
+        let replacement = Self.row(0x7_0000_0044, 0xC_0000_00E9)
+        service.storage.withLock { state in
+            let replaced = state.rows.map { $0 == f11 ? replacement : $0 }
+            state.rows = replaced + [cToD]
+            state.reads = [.rows(replaced), .rows(state.rows)]
         }
+        apply(mapper, config(), locked: true)
+        mapper.drain()
+        try #require(service.attempts.count == 1)
 
+        service.storage.withLock { state in
+            state.rows = state.rows.map { $0 == replacement ? f11 : $0 }
+        }
+        fixture.mapper().restore()
+        #expect(service.rows == [aToB, f11, cToD])
+    }
+
+    @Test func unverifiedWritePreservesPendingMapping() throws {
+        let service = Service(11, [aToB])
+        let fixture = try Fixture([service])
+        let mapper = fixture.mapper()
+        var config = config()
+        apply(mapper, config)
+        mapper.drain()
+        let oldRows = service.rows
+        let updatedF11 = Self.row(0x7_0000_0044, 0xC_0000_00E2)
+        let journal = fixture.directory.appendingPathComponent("keyboard-claims.json")
+        let previousJournal = try Data(contentsOf: journal)
+        let staged = Mutex<Data?>(nil)
+        service.storage.withLock { state in
+            state.beforeWrite = { staged.withLock { $0 = try? Data(contentsOf: journal) } }
+            state.reads = [.rows(oldRows), .rows(oldRows), .nilValue]
+        }
+        config.keyboard.fKeyOverrides["11"] = .mute
+        apply(mapper, config)
+        mapper.drain()
+        let stagedJournal = try #require(staged.withLock { $0 })
+        #expect(stagedJournal != previousJournal)
+        #expect(try Data(contentsOf: journal) == stagedJournal)
+        #expect(service.rows.contains(updatedF11))
+
+        service.storage.withLock { $0.nextWrite = .reject }
+        fixture.mapper().restore()
+        #expect(service.rows.count == 13)
+        fixture.mapper().restore()
+        #expect(service.rows == [aToB, updatedF11])
+
+        let restored = fixture.mapper()
+        apply(restored, config)
+        restored.drain()
+        fixture.mapper().restore()
+        #expect(service.rows == [aToB, updatedF11])
+    }
+
+    @Test func failedJournalRollbackPreservesIdenticalForeignMapping() throws {
+        let service = Service(11, [aToB])
+        let fixture = try Fixture([service])
+        let mapper = fixture.mapper()
+        apply(mapper, config(), locked: true)
+        mapper.drain()
+        try #require(service.rows.contains(altToWin))
+
+        let journal = fixture.directory.appendingPathComponent("keyboard-claims.json")
+        let staged = fixture.directory.appendingPathComponent("staged.json")
+        let previousJournal = try Data(contentsOf: journal)
+        service.storage.withLock { state in
+            state.nextWrite = .reject
+            state.beforeWrite = {
+                try? FileManager.default.moveItem(at: journal, to: staged)
+                try? FileManager.default.createDirectory(at: journal, withIntermediateDirectories: false)
+            }
+        }
+        apply(mapper, config())
+        mapper.drain()
+        try #require(service.attempts.count == 2)
+        try #require(!service.rows.contains(f11))
+        var isDirectory: ObjCBool = false
+        try #require(FileManager.default.fileExists(atPath: journal.path, isDirectory: &isDirectory))
+        try #require(isDirectory.boolValue)
+        #expect(try Data(contentsOf: staged) != previousJournal)
+        try FileManager.default.removeItem(at: journal)
+        try FileManager.default.moveItem(at: staged, to: journal)
+
+        service.storage.withLock { $0.rows.append(f11) }
+        fixture.mapper().restore()
+        #expect(service.rows == [aToB, f11])
+    }
+
+    @Test func recoversAfterRestart() throws {
         let drifted = Service(11, [aToB])
         let driftFixture = try Fixture([drifted])
         let driftMapper = driftFixture.mapper()
