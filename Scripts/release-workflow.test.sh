@@ -301,6 +301,17 @@ SHIM
     local stale_build
     stale_build=$(git rev-parse HEAD)
     GITHUB_SHA=$stale_build reject 'greater than on main' Scripts/draft-release.sh candidate alpha-2.2 "$stale_build"
+
+    version 2.0 7
+    git add Packaging ReleaseNotes
+    git commit -qm 'invalid two-part version'
+    git push -q origin dev
+    GITHUB_SHA=$(git rev-parse HEAD)
+    : >"$GITHUB_OUTPUT"
+    : >"$fixture/gh.log"
+    reject 'Usage:' Scripts/draft-release.sh candidate 2.0 "$GITHUB_SHA"
+    [[ ! -s "$GITHUB_OUTPUT" && ! -s "$fixture/gh.log" ]] ||
+        fail "invalid version wrote workflow outputs or called GitHub"
     draft_upload_reads
     echo "pass: release workflow draft"
 )

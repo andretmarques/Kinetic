@@ -89,7 +89,7 @@ release_for_tag() {
 
 check_candidate() {
     local version="$1" tag plist build app_build=''
-    tag=$(tag_for_version "$version")
+    tag=$(tag_for_version "$version") || return
     for plist in Packaging/{Kinetic,KineticAgent}-Info.plist; do
         [[ $(plist_value CFBundleShortVersionString <"$plist") == "$version" ]] ||
             fail "$plist must have version $version."
