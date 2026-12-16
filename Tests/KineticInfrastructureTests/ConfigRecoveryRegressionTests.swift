@@ -62,6 +62,47 @@ import KineticInfrastructure
         }
     }
 
+    @Test func firstReadableEditStartsUnregisteredAgentOnce() throws {
+        let repository = makeRepository()
+        defer { try? FileManager.default.removeItem(at: repository.directory) }
+        let file = repository.directory.appendingPathComponent("config.json")
+        let unsupported = Data(#"{"version":99,"agentEnabled":false}"#.utf8)
+        try unsupported.write(to: file)
+        var state = SettingsState(config: KineticConfig(), status: AgentStatus(), configAvailable: false)
+        let change = ConfigChange.edit(.setPaused(true))
+        #expect(throws: ConfigImportError.self) { try repository.commit(change) }
+        #expect(try Data(contentsOf: file) == unsupported)
+        for _ in 0..<4 {
+            #expect(SettingsReducer.reduce(&state, .agentObserved(isRunning: false, registration: .notRegistered)).isEmpty)
+        }
+        #expect(!state.configAvailable)
+
+        try ConfigRepository.exportData(KineticConfig()).write(to: file)
+        let saved = try repository.commit(change).snapshot
+        #expect(SettingsReducer.reduce(&state, .committed(saved, change: change)) == [.ensureAgentRunning])
+        #expect(state.configAvailable)
+        #expect(state.snapshot == saved)
+        #expect(SettingsReducer.reduce(&state, .configLoaded(saved.config, history: saved.history)).isEmpty)
+        let resume = ConfigChange.edit(.setPaused(false))
+        let next = try repository.commit(resume).snapshot
+        #expect(SettingsReducer.reduce(&state, .committed(next, change: resume)).isEmpty)
+        for _ in 0..<4 {
+            #expect(SettingsReducer.reduce(&state, .agentObserved(isRunning: false, registration: .notRegistered)).isEmpty)
+        }
+    }
+
+    @Test func coldStartQuarantinesMalformedSettings() throws {
+        let repository = makeRepository()
+        defer { try? FileManager.default.removeItem(at: repository.directory) }
+        let file = repository.directory.appendingPathComponent("config.json")
+        let backup = repository.directory.appendingPathComponent("config.corrupt.json")
+        let damaged = Data("{".utf8)
+        try damaged.write(to: file)
+        #expect(try repository.loadSnapshot(quarantineCorruption: true) == ConfigSnapshot())
+        #expect(!FileManager.default.fileExists(atPath: file.path))
+        #expect(try Data(contentsOf: backup) == damaged)
+    }
+
     @Test(arguments: [-1, 0]) func legacyImportKeepsRecovery(version: Int) throws {
         let repository = makeRepository()
         defer { try? FileManager.default.removeItem(at: repository.directory) }
@@ -134,6 +175,33 @@ import KineticInfrastructure
         #expect(throws: DecodingError.self) { try repository.loadSnapshot(quarantineCorruption: false) }
         #expect(try Data(contentsOf: file) == damaged)
         #expect(try Data(contentsOf: backup) == previousBackup)
+
+        var settings = SettingsState(config: edited.config, status: AgentStatus(), history: edited.history)
+        var agent = AgentState(config: edited.config, history: edited.history)
+        let rules = agent.inputRules
+        let message = "Settings changed. Review them and try again."
+        _ = SettingsReducer.reduce(&settings, .configReadFailed(nil))
+        _ = SettingsReducer.reduce(&settings, .failed(message))
+        _ = AgentReducer.reduce(&agent, .menuFinished(nil, error: message))
+
+        let peer = ConfigRepository(directory: repository.directory)
+        for _ in 0..<2 {
+            for reader in [repository, peer] {
+                #expect(throws: DecodingError.self) { try reader.loadSnapshot() }
+                #expect((try? Data(contentsOf: file)) == damaged)
+                #expect(try Data(contentsOf: backup) == previousBackup)
+            }
+            #expect(SettingsReducer.reduce(&settings, .configReadFailed("Read failed")).isEmpty)
+            #expect(SettingsReducer.reduce(&settings, .agentObserved(isRunning: false, registration: .enabled)).isEmpty)
+            #expect(!settings.configAvailable)
+            #expect(settings.snapshot == edited)
+            #expect(settings.alertMessage == message)
+            #expect(AgentReducer.reduce(&agent, .configReadFailed("Read failed")).isEmpty)
+            #expect(agent.config == edited.config)
+            #expect(agent.history == edited.history)
+            #expect(agent.inputRules == rules)
+            #expect(agent.menuError == message)
+        }
 
         #expect(try repository.update(.setPaused(true)).paused)
         #expect(try Data(contentsOf: backup) == damaged)

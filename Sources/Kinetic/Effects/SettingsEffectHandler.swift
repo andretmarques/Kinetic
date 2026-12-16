@@ -220,13 +220,11 @@ final class SettingsEffectHandler {
     private func persist(_ change: ConfigChange) -> Bool {
         do {
             let (snapshot, changed) = try repository.commit(change)
-            let replaced: Bool
-            if case .replace = change { replaced = true } else { replaced = false }
-            store.send(.committed(snapshot, replaced: replaced))
+            store.send(.committed(snapshot, change: change))
             if changed { AgentChannel.post(.configChanged) }
             return true
         } catch {
-            if let snapshot = try? repository.loadSnapshot(quarantineCorruption: false) {
+            if let snapshot = try? repository.loadSnapshot() {
                 store.send(.configLoaded(snapshot.config, history: snapshot.history))
             } else {
                 store.send(.configReadFailed(nil))

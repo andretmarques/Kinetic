@@ -48,10 +48,10 @@ public struct ConfigRepository: Sendable {
     }
 
     public func loadConfig() -> KineticConfig {
-        (try? loadSnapshot().config) ?? KineticConfig()
+        (try? loadSnapshot(quarantineCorruption: true).config) ?? KineticConfig()
     }
 
-    public func loadSnapshot(quarantineCorruption: Bool = true) throws -> ConfigSnapshot {
+    public func loadSnapshot(quarantineCorruption: Bool = false) throws -> ConfigSnapshot {
         do {
             return try readDocument().snapshot
         } catch is DecodingError where quarantineCorruption {

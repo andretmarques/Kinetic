@@ -154,7 +154,7 @@ public enum SettingsIntent: Sendable {
     case edit(ConfigEdit)
     case configLoaded(KineticConfig, history: HistoryControls = .init())
     case configReadFailed(String?)
-    case committed(ConfigSnapshot, replaced: Bool)
+    case committed(ConfigSnapshot, change: ConfigChange)
     case statusLoaded(AgentStatus, live: Bool = false)
     case agentObserved(isRunning: Bool, registration: AgentRegistration, now: TimeInterval = ProcessInfo.processInfo.systemUptime)
     case agentQuitByUser
@@ -228,10 +228,10 @@ public enum SettingsReducer: Reducer {
         case let .edit(edit):
             return [.persist(edit)]
 
-        case let .committed(snapshot, replaced):
-            if replaced { state.selectedMouseKey = KineticConfig.allMiceKey }
-            // An explicit login item change handles registration after the commit.
-            state.configAvailable = true
+        case let .committed(snapshot, change):
+            if case .replace = change { state.selectedMouseKey = KineticConfig.allMiceKey }
+            // The login item handler owns registration, including rollback.
+            if case .edit(.setAgentEnabled) = change { state.configAvailable = true }
             return reduce(&state, .configLoaded(snapshot.config, history: snapshot.history))
 
         case let .configLoaded(config, history):

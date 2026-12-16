@@ -30,7 +30,7 @@ final class AgentController {
     private var terminationSource: DispatchSourceSignal?
 
     init() {
-        let snapshot = (try? repository.loadSnapshot()) ?? ConfigSnapshot()
+        let snapshot = (try? repository.loadSnapshot(quarantineCorruption: true)) ?? ConfigSnapshot()
         store = Store(initialState: AgentState(config: snapshot.config, history: snapshot.history))
         launchShowsMenuBarIcon = snapshot.config.showMenuBarIcon
         menuBar = launchShowsMenuBarIcon ? MenuBarModule() : nil
@@ -191,7 +191,7 @@ final class AgentController {
             if changed { AgentChannel.post(.configChanged) }
             store.send(.menuFinished(snapshot))
         } catch {
-            let snapshot = try? repository.loadSnapshot(quarantineCorruption: false)
+            let snapshot = try? repository.loadSnapshot()
             let message = error as? RecoveryError == .stale ? "Settings changed. Try again." : "Couldn’t save. Try again."
             store.send(.menuFinished(snapshot, error: message))
         }

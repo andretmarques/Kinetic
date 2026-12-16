@@ -11,7 +11,7 @@ struct KineticApp: App {
 
     init() {
         let repository = ConfigRepository()
-        let loaded = try? repository.loadSnapshot()
+        let loaded = try? repository.loadSnapshot(quarantineCorruption: true)
         let snapshot = loaded ?? ConfigSnapshot()
         let store = SettingsStore(
             initialState: SettingsState(config: snapshot.config, status: repository.loadStatus(),
