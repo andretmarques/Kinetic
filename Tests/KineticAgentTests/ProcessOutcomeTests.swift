@@ -34,7 +34,7 @@ struct ProcessOutcomeTests {
 
         var beeps = 0
         let runner = ActionRunner(
-            shortcuts: ShortcutRunner(executable: tool, timeout: 0.5),
+            shortcuts: ShortcutRunner(executable: tool),
             beep: { beeps += 1 },
             openBundle: { id, completion in
                 SystemOpener.open(bundleIdentifier: id, executable: tool, completion: completion)
@@ -73,17 +73,21 @@ struct ProcessOutcomeTests {
 
         beeps = 0
         var results: [ActionOutcome] = []
+        let timedRunner = ActionRunner(
+            shortcuts: ShortcutRunner(executable: tool, timeout: 2),
+            beep: { beeps += 1 }
+        )
         let deadline = ContinuousClock.now
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            runner.run(.runShortcut(name: "Deadline"), at: nil) { results.append($0) }
-            runner.run(.runShortcut(name: "Serial"), at: nil) {
+            timedRunner.run(.runShortcut(name: "Deadline"), at: nil) { results.append($0) }
+            timedRunner.run(.runShortcut(name: "Serial"), at: nil) {
                 results.append($0)
                 continuation.resume()
             }
             #expect(results.isEmpty)
         }
         #expect(results == [.failed(.shortcutTimedOut), .sent])
-        #expect(ContinuousClock.now - deadline >= .milliseconds(500))
+        #expect(ContinuousClock.now - deadline >= .seconds(2))
         #expect(beeps == 1)
         try await Task.sleep(for: .milliseconds(600))
         #expect(results == [.failed(.shortcutTimedOut), .sent] && beeps == 1)

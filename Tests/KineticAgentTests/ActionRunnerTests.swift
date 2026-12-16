@@ -20,9 +20,9 @@ struct ActionRunnerTests {
         #expect(results == [.failed(.desktopDisabled(2)), .sent])
 
         fixture.events.removeAll()
-        fixture.bind("119", key: 40, flags: 65536)
+        fixture.bind("119", key: 40, flags: Int(KeyCombo.option))
         runner.run(.desktop(2), at: nil) { results.append($0) }
-        #expect(fixture.codes == [40, 40] && fixture.flags == [65536, 65536])
+        #expect(fixture.codes == [40, 40] && fixture.flags == [KeyCombo.option, KeyCombo.option])
         fixture.entries["119"] = ["enabled": 0]
         runner.run(.desktop(2), at: nil) { results.append($0) }
         #expect(results.suffix(2) == [.sent, .failed(.desktopDisabled(2))])
