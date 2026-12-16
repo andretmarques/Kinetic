@@ -13,6 +13,85 @@ import Testing
         ProfileOpen(id: UUID(), bundle: "/Kinetic.app", writer: UUID(), clickedAt: now, ready: true)
     }
 
+    private func testState() -> SettingsState {
+        var state = makeState()
+        state.agentRunning = true
+        state.section = .buttons
+        ConfigEdit.setButtonAction(mouse: "*", button: 3, .rightClick).apply(to: &state.config)
+        var status = AgentStatus(eventTapActive: true, accessibilityGranted: true, devices: [mouse])
+        status.writer = UUID()
+        _ = SettingsReducer.reduce(&state, .statusLoaded(status, live: true))
+        _ = SettingsReducer.reduce(&state, .buttonsScreenAppeared)
+        return state
+    }
+
+    @Test func requestLifecycle() throws {
+        var state = testState()
+        let id = UUID()
+        let intent = SettingsIntent.testButton(mouse: "*", button: 3, expected: .rightClick, id: id, now: 10)
+        #expect(SettingsReducer.reduce(&state, .testButton(mouse: "*", button: 3, expected: .mute, id: id, now: 10)).isEmpty)
+        _ = SettingsReducer.reduce(&state, .selectMouse(mouse.key))
+        #expect(SettingsReducer.reduce(&state, intent).isEmpty)
+        _ = SettingsReducer.reduce(&state, .selectMouse("*"))
+        let effects = SettingsReducer.reduce(&state, intent)
+        var reply = try #require(state.buttonTest)
+        #expect(effects == [.beginButtonTest(reply)])
+        let secondEffects = SettingsReducer.reduce(&state, intent)
+        #expect(secondEffects.isEmpty)
+        reply.phase = .ready
+        #expect(SettingsReducer.reduce(&state, .testChanged(reply)) == [.confirmButtonTest(id)])
+        reply.phase = .confirmed
+        #expect(SettingsReducer.reduce(&state, .testChanged(reply)) == [.stopLearning])
+        #expect(!state.isIdentifyingButtons)
+        reply.phase = .sent
+        #expect(SettingsReducer.reduce(&state, .testChanged(reply)) == [.finishButtonTest(id), .startLearning])
+        reply.phase = .armed(armedAt: 12)
+        #expect(SettingsReducer.reduce(&state, .testChanged(reply)).isEmpty)
+        #expect(state.buttonTest?.phase == .sent)
+        let newerID = UUID()
+        _ = SettingsReducer.reduce(&state, .testButton(mouse: "*", button: 3, expected: .rightClick, id: newerID, now: 15))
+        _ = SettingsReducer.reduce(&state, .testChanged(reply))
+        _ = SettingsReducer.reduce(&state, .testUnavailable(id))
+        #expect(state.buttonTest?.id == newerID)
+        _ = SettingsReducer.reduce(&state, .testUnavailable(newerID))
+        #expect(state.buttonTest?.phase == .unavailable)
+        #expect(state.buttonTestMessage == "No result received")
+
+        for invalidation: SettingsIntent in [
+            .buttonsScreenDisappeared, .selectSection(.pointer, now: 1), .selectMouse(mouse.key),
+            .edit(.setPaused(true)), .agentQuitByUser, .restartAgent, .presentOnboarding,
+            .statusLoaded(AgentStatus()), .resetToDefaults,
+        ] {
+            var active = testState()
+            _ = SettingsReducer.reduce(&active, intent)
+            let cancellation = SettingsReducer.reduce(&active, invalidation)
+            #expect(cancellation.first == .cancelButtonTest(id))
+            #expect(active.buttonTest == nil)
+        }
+    }
+
+    @Test func buttonsPresentation() throws {
+        var state = testState()
+        #expect(!state.canTestButton(0))
+        #expect(!state.canTestButton(2))
+        #expect(state.canTestButton(3))
+        _ = SettingsReducer.reduce(&state, .edit(.setPaused(true)))
+        #expect(!state.canTestButton(3))
+        _ = SettingsReducer.reduce(&state, .edit(.setPaused(false)))
+        let id = UUID()
+        _ = SettingsReducer.reduce(&state, .testButton(mouse: "*", button: 3, expected: .rightClick, id: id, now: 1))
+        #expect(!state.canTestButton(3))
+        #expect(state.buttonTestMessage == "Waiting for Kinetic Agent")
+        var reply = try #require(state.buttonTest)
+        reply.phase = .armed(armedAt: 2)
+        _ = SettingsReducer.reduce(&state, .testChanged(reply))
+        #expect(reply.targetInstructions == "Move the pointer to the target, then press Back (button 4) within 10 seconds. Other buttons work normally.")
+        #expect(state.buttonTestMessage == "Armed")
+        #expect(!state.isIdentifyingButtons)
+        _ = SettingsReducer.reduce(&state, .statusLoaded(AgentStatus(), live: false))
+        #expect(!state.canTestButton(3))
+    }
+
     @Test func liveProfileOnly() {
         var state = makeState()
         state.agentRunning = true

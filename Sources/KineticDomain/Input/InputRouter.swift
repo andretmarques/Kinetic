@@ -42,7 +42,35 @@ public struct InputContext: Sendable {
 public struct InputRouter: Sendable {
     private static let doubleTapWindow: TimeInterval = 0.35
 
-    private var heldButtons: [Int: ButtonRoute] = [:]
+    private struct HeldButton {
+        let route: ButtonRoute
+        let protected: Bool
+        var orphaned = false
+    }
+
+    private struct Arm {
+        let test: BindingTest
+        let action: KineticAction
+        let installedAt: UInt64
+    }
+
+    private var pending: Arm?
+    private var heldButtons: [Int: HeldButton] = [:]
+
+    public var armedID: UUID? { pending?.test.id }
+
+    public mutating func arm(_ test: BindingTest, action: KineticAction, now: UInt64) -> Bool {
+        guard pending == nil, case let .armed(tick) = test.phase, tick <= now, now < test.deadline,
+              (2..<Int.max).contains(test.button), action.category == .mouse else { return false }
+        pending = Arm(test: test, action: action, installedAt: now)
+        return true
+    }
+
+    public mutating func cancel(_ id: UUID) -> Bool {
+        guard pending?.test.id == id else { return false }
+        pending = nil
+        return true
+    }
     private var swallowedKeys: Set<UInt16> = []
     private var substituteIsDown = false
     private var convertedMediaKeys: [Int: UInt16] = [:]
@@ -55,15 +83,38 @@ public struct InputRouter: Sendable {
         phase: ButtonPhase,
         context: InputContext
     ) -> (route: ButtonRoute, command: InputCommand?) {
+        let result = routeButton(button, phase: phase, context: context, eventTime: 0,
+                                 now: DispatchTime.now().uptimeNanoseconds)
+        return (result.route, result.command)
+    }
+
+    public mutating func routeButton(
+        _ button: Int, phase: ButtonPhase, context: InputContext, eventTime: UInt64, now: UInt64
+    ) -> (route: ButtonRoute, command: InputCommand?, claimed: UUID?) {
+        guard button >= 2, button < Int.max else { return (.pass, nil, nil) }
+        if let pending, now >= pending.test.deadline || !context.rules.isEnabled {
+            self.pending = nil
+        }
         switch phase {
-        case .down:
-            let (route, command) = decideButton(button, context: context)
-            heldButtons[button] = route
-            return (route, command)
         case .dragged:
-            return (heldButtons[button] ?? .pass, nil)
+            return (heldButtons[button]?.route ?? .pass, nil, nil)
         case .up:
-            return (heldButtons.removeValue(forKey: button) ?? .pass, nil)
+            return (heldButtons.removeValue(forKey: button)?.route ?? .pass, nil, nil)
+        case .down:
+            if heldButtons[button]?.orphaned == true { heldButtons.removeValue(forKey: button) }
+            if heldButtons[button]?.protected == true { return (.swallow, nil, nil) }
+            if let pending, heldButtons[button] == nil, pending.test.button == button,
+               eventTime != 0, pending.installedAt <= eventTime, eventTime <= now {
+                self.pending = nil
+                let (route, command) = routeAction(pending.action)
+                heldButtons[button] = HeldButton(route: route, protected: true)
+                return (route, command, pending.test.id)
+            }
+            var ordinary = context
+            if pending != nil { ordinary.isLearning = false }
+            let (route, command) = decideButton(button, context: ordinary)
+            heldButtons[button] = HeldButton(route: route, protected: ordinary.isLearning)
+            return (route, command, nil)
         }
     }
 
@@ -158,6 +209,10 @@ public struct InputRouter: Sendable {
         substituteIsDown = false
         // A release may have been lost while the tap was off.
         convertedMediaKeys.removeAll()
+        pending = nil
+        for button in Array(heldButtons.keys) {
+            heldButtons[button]?.orphaned = true
+        }
     }
 
     private func decideButton(_ button: Int, context: InputContext) -> (ButtonRoute, InputCommand?) {
@@ -167,6 +222,10 @@ public struct InputRouter: Sendable {
         guard context.rules.isEnabled, let action = context.rules.buttonActions[button] else {
             return (.pass, nil)
         }
+        return routeAction(action)
+    }
+
+    private func routeAction(_ action: KineticAction) -> (ButtonRoute, InputCommand?) {
         switch action {
         case .middleClick: return (.asMiddle, nil)
         case .rightClick: return (.asRight, nil)

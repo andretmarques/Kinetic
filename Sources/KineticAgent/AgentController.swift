@@ -14,6 +14,9 @@ final class AgentController {
     private let repository = ConfigRepository()
     private let store: Store<AgentReducer>
     private let tap: EventTap
+    private let actions: ActionRunner
+    private var activeTest: UUID?
+    private var testPoll: Task<Void, Never>?
     private let deviceMonitor = DeviceMonitor()
     private let pointer: PointerApplier
     private let keyMapper: KeyMapper
@@ -35,6 +38,7 @@ final class AgentController {
         launchShowsMenuBarIcon = config.showMenuBarIcon
         menuBar = launchShowsMenuBarIcon ? MenuBarModule() : nil
         let actions = ActionRunner()
+        self.actions = actions
         tap = EventTap { action, location in
             actions.runBinding(action, at: location, report: { store.send(.actionFailureChanged($0)) })
         }
@@ -62,9 +66,13 @@ final class AgentController {
         menuBar?.start { [weak self] command in
             self?.store.send(.menu(command))
         }
+        tap.onTestClaim = { [weak self] id, tick, command, point in
+            self?.claimTest(id, tick: tick, command: command, point: point)
+        }
         tap.onStateChange = { [weak self] in
             Task { @MainActor in
                 self?.observeStatus()
+                if let self, let id = self.activeTest { self.reconcileTest(id) }
             }
         }
         deviceMonitor.onChange = { [weak self] devices in
@@ -74,6 +82,7 @@ final class AgentController {
         observeMessages()
         deviceMonitor.start()
         wakeMonitor.onWake = { [weak self] in
+            self?.cancelActiveTest()
             self?.store.send(.reapplyRequested)
         }
         wakeMonitor.start()
@@ -84,6 +93,7 @@ final class AgentController {
     }
 
     private func quit() {
+        cancelActiveTest()
         _ = revokeProfileOpen()
         pointer.restore()
         keyMapper.restore()
@@ -139,6 +149,7 @@ final class AgentController {
     /// so changing it starts this same process over.
     private func relaunch() {
         guard needsRelaunch else { return }
+        cancelActiveTest()
         // execv preserves the PID. Retire the last reply before Settings can mistake it for the new agent's.
         guard (try? repository.retireStatus(store.state.status, forMenuBarIcon: store.state.config.showMenuBarIcon)) == true else { return }
         AgentChannel.post(.statusChanged)
@@ -190,12 +201,17 @@ final class AgentController {
 
     private func persist(_ edit: ConfigEdit) {
         guard (try? repository.update(edit)) != nil else { return }
+        if let activeTest { reconcileTest(activeTest) }
         AgentChannel.post(.configChanged)
     }
 
     private func observeMessages() {
         observe(.configChanged) { controller, _ in
+            if let id = controller.activeTest { controller.reconcileTest(id) }
             controller.store.send(.configLoaded(controller.repository.loadConfig()))
+        }
+        observe(.bindingTestChanged) { controller, payload in
+            if let payload, let id = UUID(uuidString: payload) { controller.reconcileTest(id) }
         }
         observe(.reapplyRequested) { controller, _ in
             controller.store.send(.reapplyRequested)
@@ -220,6 +236,143 @@ final class AgentController {
         }
         observe(.learnStop) { controller, _ in
             controller.tap.stopLearnMode()
+        }
+    }
+
+    private var testTapUsable: Bool { tap.isActive && AXIsProcessTrusted() }
+
+    private func reconcileTest(_ id: UUID) {
+        guard activeTest == nil || activeTest == id else { return }
+        guard let test = try? repository.readTest(id), test.writer == profileWriter else {
+            if activeTest == id, tap.retireTest(id) { stopTrackingTest(id) }
+            return
+        }
+        if test.phase.isSettled {
+            stopTrackingTest(id)
+            return
+        }
+        let now = DispatchTime.now().uptimeNanoseconds
+        switch test.phase {
+        case .requested:
+            guard testTapUsable, now < test.deadline else {
+                _ = advanceTest(test, to: .unavailable)
+                return
+            }
+            if advanceTest(test, to: .ready) { trackTest(id) }
+        case .ready:
+            if activeTest == id, now >= test.deadline || !testTapUsable {
+                settleTest(test, as: .unavailable)
+            }
+        case .confirmed:
+            guard activeTest == id, now < test.deadline, testTapUsable else {
+                settleTest(test, as: .unavailable)
+                return
+            }
+            if let action = try? repository.takeTest(test, tapUsable: { testTapUsable }, install: tap.installTest) {
+                notifyTest(id)
+                if action.category != .mouse { runTest(id, command: .run(action), point: nil) }
+            } else if let current = try? repository.readTest(id) {
+                settleTest(current, as: .unavailable)
+            }
+        case .armed, .cancelling:
+            guard activeTest == id else { return }
+            let phase: BindingTest.Phase
+            if now >= test.deadline { phase = .expired }
+            else if case .cancelling = test.phase { phase = .cancelled }
+            else if !testTapUsable || !tap.hasPendingTest(id) { phase = .unavailable }
+            else { return }
+            if tap.retireTest(id) { settleTest(test, as: phase) }
+        case .running:
+            if activeTest == id, now >= test.deadline { stopTrackingTest(id) }
+        default:
+            break
+        }
+    }
+
+    private func trackTest(_ id: UUID) {
+        activeTest = id
+        testPoll?.cancel()
+        testPoll = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .milliseconds(250)) } catch { break }
+                self?.reconcileTest(id)
+            }
+        }
+    }
+
+    private func stopTrackingTest(_ id: UUID) {
+        guard activeTest == id else { return }
+        tap.finishTest(id)
+        activeTest = nil
+        testPoll?.cancel()
+        testPoll = nil
+    }
+
+    private func cancelActiveTest() {
+        guard let id = activeTest else { return }
+        guard let test = try? repository.readTest(id) else {
+            if tap.retireTest(id) { stopTrackingTest(id) }
+            return
+        }
+        switch test.phase {
+        case .requested, .ready, .confirmed, .armed, .cancelling:
+            if tap.retireTest(id) { settleTest(test, as: .unavailable) }
+        default:
+            break
+        }
+    }
+
+    private func advanceTest(_ test: BindingTest, to phase: BindingTest.Phase) -> Bool {
+        guard (try? repository.advanceTest(test, to: phase)) == true else { return false }
+        notifyTest(test.id)
+        return true
+    }
+
+    private func settleTest(_ test: BindingTest, as phase: BindingTest.Phase) {
+        if test.phase.isSettled { notifyTest(test.id) }
+        else if !advanceTest(test, to: phase) { return }
+        stopTrackingTest(test.id)
+    }
+
+    private func notifyTest(_ id: UUID) {
+        AgentChannel.post(.bindingTestChanged, payload: id.uuidString)
+    }
+
+    private func claimTest(_ id: UUID, tick: UInt64, command: InputCommand?, point: CGPoint) {
+        guard activeTest == id else { return }
+        // Settings can publish cancellation between our read and compare-and-replace.
+        for _ in 0..<2 {
+            guard let test = try? repository.readTest(id) else { break }
+            switch test.phase {
+            case .armed, .cancelling:
+                if advanceTest(test, to: .running(startedAt: tick)) {
+                    tap.finishTest(id)
+                    runTest(id, command: command, point: point)
+                    return
+                }
+            default:
+                break
+            }
+        }
+        stopTrackingTest(id)
+    }
+
+    private func runTest(_ id: UUID, command: InputCommand?, point: CGPoint?) {
+        Self.dispatchTest(command, at: point, runner: actions) { [weak self] result in
+            guard let self, activeTest == id, let current = try? repository.readTest(id),
+                  case .running = current.phase else { return }
+            settleTest(current, as: result)
+        }
+    }
+
+    static func dispatchTest(
+        _ command: InputCommand?, at point: CGPoint?, runner: ActionRunner,
+        completion: @escaping @MainActor @Sendable (BindingTest.Phase) -> Void
+    ) {
+        if case let .run(action) = command {
+            runner.run(action, at: point) { completion(BindingTest.Phase(outcome: $0)) }
+        } else {
+            completion(.sent)
         }
     }
 

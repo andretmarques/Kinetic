@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 @testable import KineticDomain
 
@@ -12,6 +13,7 @@ import Testing
         paused: Bool = false,
         substitute: FnSubstitute = .rightControl,
         button: KineticAction? = nil,
+        otherButton: KineticAction? = nil,
         learning: Bool = false,
         locked: Bool = false,
         keyboardPresent: Bool = true
@@ -26,11 +28,71 @@ import Testing
         if let button {
             config.mice["*"]?.buttons["3"] = button
         }
+        config.mice["*"]?.buttons["4"] = otherButton
         return InputContext(
             rules: InputRules(config: config, devices: keyboardPresent ? [keyboard] : []),
             isLearning: learning,
             isLocked: locked
         )
+    }
+
+    @Test func identifySequence() {
+        var router = InputRouter()
+        let down = router.routeButton(3, phase: .down, context: context(learning: true))
+        #expect(down.command == .reportButton(3))
+        #expect(router.routeButton(3, phase: .down, context: context(button: .mute)).command == nil)
+        #expect(router.routeButton(3, phase: .dragged, context: context()).route == .swallow)
+        #expect(router.routeButton(3, phase: .up, context: context()).route == .swallow)
+        #expect(router.routeButton(1, phase: .down, context: context(learning: true)).route == .pass)
+    }
+
+    private func armedTest(at tick: UInt64 = 10) -> BindingTest {
+        BindingTest(id: UUID(), writer: UUID(), mouse: "*", button: 3, issued: 1, phase: .armed(armedAt: tick))
+    }
+
+    @Test func claimBoundary() {
+        var router = InputRouter()
+        let ordinary = context(button: .mute)
+        let test = armedTest()
+        _ = router.routeButton(3, phase: .down, context: ordinary)
+        #expect(router.arm(test, action: .rightClick, now: 20) == true)
+        let preHeld = router.routeButton(3, phase: .down, context: ordinary, eventTime: 20, now: 20)
+        #expect(preHeld.claimed == nil)
+        #expect(preHeld.command == .run(.mute))
+        #expect(router.routeButton(3, phase: .up, context: ordinary, eventTime: 21, now: 21).route == .swallow)
+        for tick: UInt64 in [0, 15, 22] {
+            #expect(router.routeButton(3, phase: .down, context: ordinary, eventTime: tick, now: 21).claimed == nil)
+            #expect(router.routeButton(3, phase: .up, context: ordinary, eventTime: 21, now: 21).route == .swallow)
+        }
+        #expect(router.routeButton(3, phase: .up, context: ordinary, eventTime: 21, now: 21).route == .pass)
+        let wrong = router.routeButton(4, phase: .down, context: context(otherButton: .back, learning: true),
+                                       eventTime: 21, now: 21)
+        #expect(wrong.command == .run(.back))
+        #expect(wrong.claimed == nil)
+        #expect(router.routeButton(3, phase: .down, context: ordinary, eventTime: 21, now: 21).claimed == test.id)
+        #expect(router.routeButton(3, phase: .down, context: ordinary, eventTime: 21, now: 21).route == .swallow)
+        #expect(router.routeButton(3, phase: .up, context: ordinary, eventTime: 21, now: 21).route == .asRight)
+        #expect(router.arm(test, action: .middleClick, now: 30) == true)
+        #expect(router.routeButton(3, phase: .down, context: ordinary,
+                                   eventTime: test.deadline, now: test.deadline).claimed == nil)
+    }
+
+    @Test func cancelRace() {
+        var router = InputRouter()
+        let test = armedTest()
+        #expect(router.arm(test, action: .rightClick, now: 10) == true)
+        #expect(router.cancel(test.id) == true)
+        #expect(router.routeButton(3, phase: .down, context: context(), eventTime: 11, now: 11).claimed == nil)
+        _ = router.routeButton(3, phase: .up, context: context())
+        #expect(router.arm(test, action: .rightClick, now: 12) == true)
+        #expect(router.routeButton(3, phase: .down, context: context(), eventTime: 12, now: 12).claimed == test.id)
+        #expect(router.cancel(test.id) == false)
+        router.tapWasReenabled()
+        let up = router.routeButton(3, phase: .up, context: context(paused: true, button: .mute, learning: true))
+        #expect(up.route == .asRight)
+        #expect(router.arm(test, action: .rightClick, now: 13) == true)
+        router.tapWasReenabled()
+        #expect(router.routeButton(3, phase: .down, context: context(), eventTime: 14, now: 14).claimed == nil)
     }
 
     @Test func functionKeyIsTakenOverAndRunsItsAction() {

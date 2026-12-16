@@ -12,6 +12,8 @@ final class SettingsEffectHandler {
 
     private var observers: [NSObjectProtocol] = []
     private var pollTask: Task<Void, Never>?
+    private var testTask: Task<Void, Never>?
+    private var pollingTest: BindingTest?
     private var learnTask: Task<Void, Never>?
     private var profileTimeout: Task<Void, Never>?
     private var profileProof: (nonce: UUID, writer: UUID)?
@@ -53,6 +55,14 @@ final class SettingsEffectHandler {
             AgentChannel.post(.statusRequested)
         case .reapply:
             AgentChannel.post(.reapplyRequested)
+        case let .beginButtonTest(test):
+            beginTest(test)
+        case let .confirmButtonTest(id):
+            confirmTest(id)
+        case let .cancelButtonTest(id):
+            cancelTest(id)
+        case let .finishButtonTest(id):
+            finishTest(id)
         case .startLearning:
             startLearning()
         case .stopLearning:
@@ -82,10 +92,23 @@ final class SettingsEffectHandler {
             self?.profileProof = nil
         }
         observe(.buttonPressed) { store, payload in
-            if let payload, let button = Int(payload) {
+            if store.state.isIdentifyingButtons, NSApp.isActive,
+               let payload, let button = Int(payload), (2..<Int.max).contains(button) {
                 store.send(.buttonPressed(button))
             }
         }
+
+        observe(.bindingTestChanged) { [weak self] _, payload in
+            if let payload, let id = UUID(uuidString: payload) { self?.readTest(id) }
+        }
+        observers.append(NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                if let self, let id = self.pollingTest?.id { self.cancelTest(id) }
+                self?.stopLearning()
+            }
+        })
 
         reportAgentState()
         pollTask = Task { [weak self] in
@@ -235,13 +258,98 @@ final class SettingsEffectHandler {
         }
     }
 
+    private func beginTest(_ test: BindingTest) {
+        guard store.state.buttonTest == test,
+              (try? repository.beginTest(test, expected: store.state.config)) == true else {
+            store.send(.testUnavailable(test.id, missingResult: false))
+            return
+        }
+        testTask?.cancel()
+        pollingTest = test
+        wakeTest(test.id)
+        testTask = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .milliseconds(250)) } catch { break }
+                self?.pollTest(test.id)
+            }
+        }
+    }
+
+    private func readTest(_ id: UUID) {
+        guard pollingTest?.id == id, let update = try? repository.readTest(id) else { return }
+        store.send(.testChanged(update))
+    }
+
+    private func pollTest(_ id: UUID) {
+        readTest(id)
+        guard pollingTest?.id == id, let test = store.state.buttonTest,
+              test.id == id, !test.phase.isSettled else { return }
+        let now = DispatchTime.now().uptimeNanoseconds
+        if now >= test.deadline, now - test.deadline >= BindingTest.handshake {
+            store.send(.testUnavailable(id))
+            return
+        }
+        switch test.phase {
+        case .requested, .confirmed, .cancelling:
+            wakeTest(id)
+        case .ready:
+            confirmTest(id)
+        default:
+            break
+        }
+    }
+
+    private func confirmTest(_ id: UUID) {
+        let state = store.state
+        guard pollingTest?.id == id, let ready = state.buttonTest, ready.id == id, ready.phase == .ready,
+              state.status.writer == ready.writer, state.selectedMouseKey == ready.mouse,
+              ready.assignment(in: state.config) == state.buttonTestAction,
+              (try? repository.advanceTest(ready, to: .confirmed)) == true else { return }
+        var confirmed = ready
+        confirmed.phase = .confirmed
+        store.send(.testChanged(confirmed))
+        wakeTest(id)
+    }
+
+    private func cancelTest(_ id: UUID) {
+        guard let tracked = pollingTest, tracked.id == id else { return }
+        // READY or ARMED may have replaced our first read while the two processes were racing.
+        for _ in 0..<4 {
+            guard let test = try? repository.readTest(id), test.writer == tracked.writer else { break }
+            guard test.phase.canCancel else { break }
+            let phase: BindingTest.Phase = if case let .armed(tick) = test.phase {
+                .cancelling(armedAt: tick)
+            } else {
+                .cancelled
+            }
+            if (try? repository.advanceTest(test, to: phase)) == true {
+                wakeTest(id)
+                readTest(id)
+                break
+            }
+        }
+        if store.state.buttonTest?.id != id { finishTest(id) }
+    }
+
+    private func finishTest(_ id: UUID) {
+        guard let test = pollingTest, test.id == id else { return }
+        pollingTest = nil
+        testTask?.cancel()
+        testTask = nil
+        try? repository.removeTest(id, writer: test.writer)
+    }
+
+    private func wakeTest(_ id: UUID) {
+        AgentChannel.post(.bindingTestChanged, payload: id.uuidString)
+    }
+
     /// Learn mode expires unless renewed, so a crash here can never leave the mouse's side buttons dead.
     private func startLearning() {
         learnTask?.cancel()
         learnTask = Task {
             var isRenewing = false
             while !Task.isCancelled {
-                if NSApp.isActive {
+                if NSApp.isActive && store.state.isIdentifyingButtons {
                     AgentChannel.post(.learnRenew)
                     isRenewing = true
                 } else if isRenewing {

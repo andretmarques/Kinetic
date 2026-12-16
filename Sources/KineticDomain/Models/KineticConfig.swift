@@ -229,6 +229,13 @@ public struct KineticConfig: Codable, Equatable, Sendable {
         return self.mice[mouse.key] == nil ? .shared : .device(key: mouse.key, name: mouse.name)
     }
 
+    func isSelectableMouse(_ key: String, devices: [DeviceInfo]) -> Bool {
+        if key == Self.allMiceKey { return true }
+        guard !hiddenDevices.contains(key) else { return false }
+        let connected = devices.filter { $0.kind == .mouse && $0.key == key }
+        return connected.isEmpty ? mice[key] != nil : connected.contains(where: isEnabled)
+    }
+
     public func mouseProfile(for deviceKey: String?) -> MouseProfile {
         if let deviceKey, let own = mice[deviceKey] {
             return own

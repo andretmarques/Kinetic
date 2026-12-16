@@ -92,7 +92,7 @@ Everything lives in five sections of the settings window. Changes apply straight
 
 ### Buttons
 
-1. Open **Buttons** and press any button on your mouse. Its row lights up.
+1. Bring **Buttons** to the front and press a remappable button while identification is active. Kinetic names it and lights up its row for two seconds. That press does not run the action.
 2. Click the action next to it, and pick or search for what it should do:
    - **Desktops:** next or previous desktop, Mission Control, App Exposé, Show Desktop
    - **System:** Spotlight, Notification Center, Lock Screen, screenshots, Dictation
@@ -100,7 +100,9 @@ Everything lives in five sections of the settings window. Changes apply straight
    - **Mouse:** middle click, right click, double click
    - **Media:** play, pause, tracks, volume, brightness
    - **Custom:** any keyboard shortcut, any app, or a macOS Shortcut
-3. Leave the screen to use it. While **Buttons** is open, pressing a button only identifies it.
+3. To try the saved assignment in the profile you’re editing, use **Test** or **Arm**. **Test** runs the action immediately in the frontmost app. For a click remap, choose **Arm**, wait for the target instructions, then switch apps if needed. Move the pointer to the target and press the named button within 10 seconds. Other buttons follow the live profile while you aim.
+
+Choose **Cancel** to end a pending test. Leaving the Buttons screen or changing settings also ends it. If the test has already caught the press, it still handles that press through release. Buttons with the same number on different mice can trigger the same test. **Sent** means Kinetic sent the input or the system tool reported success. Check the target app for the effect.
 
 The left and right buttons can't be remapped. If Settings says “Switch to Desktop 2” is off, turn it on in **System Settings → Keyboard → Keyboard Shortcuts → Mission Control**. Press the same mouse button or F-key again. Settings clears the message when Kinetic sends the shortcut. You can tell it worked when macOS switches desktops.
 
