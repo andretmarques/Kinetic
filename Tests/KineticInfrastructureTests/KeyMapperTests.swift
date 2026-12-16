@@ -359,17 +359,36 @@ import Testing
         #expect(try Data(contentsOf: journal) == stagedJournal)
         #expect(service.rows.contains(updatedF11))
 
-        service.storage.withLock { $0.nextWrite = .reject }
+        let unverified = oldRows.map { $0 == f11 ? updatedF11 : $0 }
         fixture.mapper().restore()
-        #expect(service.rows.count == 13)
-        fixture.mapper().restore()
-        #expect(service.rows == [aToB, updatedF11])
+        #expect(service.rows == unverified)
 
         let restored = fixture.mapper()
         apply(restored, config)
         restored.drain()
         fixture.mapper().restore()
-        #expect(service.rows == [aToB, updatedF11])
+        #expect(service.rows == unverified)
+        #expect(service.attempts.count == 2)
+    }
+
+    @Test func confirmedCleanupRetriesAfterOutageAndRejection() throws {
+        let service = Service(11, [aToB])
+        let fixture = try Fixture([service])
+        let mapper = fixture.mapper()
+        apply(mapper, config())
+        mapper.drain()
+        let confirmed = service.rows
+        try #require(confirmed.contains(f11))
+
+        service.storage.withLock { $0.reads = [.rows(confirmed), .failed] }
+        fixture.mapper().restore()
+        #expect(service.attempts.count == 1)
+        service.storage.withLock { $0.nextWrite = .reject }
+        fixture.mapper().restore()
+        #expect(service.attempts.count == 2)
+        #expect(service.rows == confirmed)
+        fixture.mapper().restore()
+        #expect(service.rows == [aToB])
     }
 
     @Test func mismatchedReadbackDoesNotReviveDisprovedClaim() throws {
@@ -397,29 +416,51 @@ import Testing
 
         service.storage.withLock { $0.rows.append(altToWin) }
         fixture.mapper().restore()
-        #expect(service.rows == [aToB, updatedF11, altToWin])
+        #expect(service.rows == readback + [altToWin])
     }
 
-    @Test func failedJournalRollbackPreservesIdenticalForeignMapping() throws {
+    enum InterruptedWrite: CaseIterable, Sendable {
+        case rejectedAddition, acceptedCleanup, mismatchedUpdate
+    }
+
+    @Test(arguments: InterruptedWrite.allCases)
+    func failedJournalRollbackPreservesIdenticalForeignMapping(operation: InterruptedWrite) throws {
         let service = Service(11, [aToB])
         let fixture = try Fixture([service])
         let mapper = fixture.mapper()
-        apply(mapper, config(), locked: true)
+        apply(mapper, config(), locked: operation == .rejectedAddition)
         mapper.drain()
         try #require(service.rows.contains(altToWin))
+        try #require(service.rows.contains(f11) == (operation != .rejectedAddition))
+        let updatedF11 = Self.row(0x7_0000_0044, 0xC_0000_00E2)
+        let readback = service.rows.filter { $0 != altToWin }.map { $0 == f11 ? updatedF11 : $0 }
 
         let journal = fixture.directory.appendingPathComponent("keyboard-claims.json")
         let staged = fixture.directory.appendingPathComponent("staged.json")
         let previousJournal = try Data(contentsOf: journal)
         service.storage.withLock { state in
-            state.nextWrite = .reject
+            if operation == .rejectedAddition { state.nextWrite = .reject }
+            if operation == .mismatchedUpdate { state.nextWrite = .ignore }
             state.beforeWrite = {
+                if operation == .mismatchedUpdate { service.storage.withLock { $0.rows = readback } }
                 try? FileManager.default.moveItem(at: journal, to: staged)
                 try? FileManager.default.createDirectory(at: journal, withIntermediateDirectories: false)
             }
         }
-        apply(mapper, config())
-        mapper.drain()
+        switch operation {
+        case .acceptedCleanup:
+            mapper.restore()
+            try #require(service.rows == [aToB])
+        case .mismatchedUpdate:
+            var config = config()
+            config.keyboard.fKeyOverrides["11"] = .mute
+            apply(mapper, config)
+            mapper.drain()
+            try #require(service.rows == readback)
+        case .rejectedAddition:
+            apply(mapper, config())
+            mapper.drain()
+        }
         try #require(service.attempts.count == 2)
         try #require(!service.rows.contains(f11))
         var isDirectory: ObjCBool = false
@@ -429,9 +470,12 @@ import Testing
         try FileManager.default.removeItem(at: journal)
         try FileManager.default.moveItem(at: staged, to: journal)
 
-        service.storage.withLock { $0.rows.append(f11) }
+        let beforeRestart = service.rows
+        let recreated = operation == .mismatchedUpdate ? altToWin : f11
+        service.storage.withLock { $0.rows.append(recreated) }
         fixture.mapper().restore()
-        #expect(service.rows == [aToB, f11])
+        #expect(service.rows == beforeRestart + [recreated])
+        #expect(service.attempts.count == 2)
     }
 
     @Test func recoversAfterRestart() throws {
