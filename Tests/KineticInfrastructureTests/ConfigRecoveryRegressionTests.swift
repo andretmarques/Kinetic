@@ -3,6 +3,14 @@ import KineticDomain
 import Testing
 import KineticInfrastructure
 
+extension KineticConfig {
+    static var recoveredDefaults: Self {
+        var config = KineticConfig()
+        config.agentEnabled = false
+        return config
+    }
+}
+
 @Suite struct ConfigRecoveryRegressionTests {
     private func makeRepository() -> ConfigRepository {
         ConfigRepository(directory: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
@@ -91,6 +99,56 @@ import KineticInfrastructure
         }
     }
 
+    private func checkExplicitEnable(_ repository: ConfigRepository, damaged: Data) throws {
+        let saved = try repository.loadSnapshot()
+        var state = SettingsState(config: saved.config, status: AgentStatus(), history: saved.history)
+        _ = SettingsReducer.reduce(&state, .agentObserved(isRunning: false, registration: .notRegistered))
+        #expect(SettingsReducer.reduce(&state, .setAgentEnabled(true)) == [.setRegistered(true)])
+        let change = ConfigChange.edit(.setAgentEnabled(true))
+        let result = try repository.commit(change)
+        #expect(result.changed)
+        let enabled = result.snapshot
+        #expect(SettingsReducer.reduce(&state, .committed(enabled, change: change)).isEmpty)
+        #expect(SettingsReducer.reduce(&state, .configLoaded(enabled.config, history: enabled.history)).isEmpty)
+        let reopened = ConfigRepository(directory: repository.directory)
+        #expect(try reopened.loadSnapshot().config.agentEnabled)
+        #expect(try Data(contentsOf: repository.directory.appendingPathComponent("config.corrupt.json")) == damaged)
+    }
+
+    @Test func corruptEditKeepsLoginOff() throws {
+        let repository = makeRepository()
+        defer { try? FileManager.default.removeItem(at: repository.directory) }
+        let file = repository.directory.appendingPathComponent("config.json")
+        let backup = repository.directory.appendingPathComponent("config.corrupt.json")
+        let prior = try repository.commit(.edit(.setAgentEnabled(false))).snapshot
+        var state = SettingsState(config: prior.config, status: AgentStatus(), history: prior.history)
+        _ = SettingsReducer.reduce(&state, .agentObserved(isRunning: false, registration: .notRegistered))
+        let damaged = Data("{".utf8)
+        try damaged.write(to: file)
+        #expect(throws: DecodingError.self) { try repository.loadSnapshot() }
+        #expect(try Data(contentsOf: file) == damaged)
+        #expect(!FileManager.default.fileExists(atPath: backup.path))
+        _ = SettingsReducer.reduce(&state, .configReadFailed(nil))
+        #expect(!state.configAvailable)
+
+        let change = ConfigChange.edit(.setPaused(true))
+        let result = try repository.commit(change)
+        let saved = result.snapshot
+        #expect(result.changed)
+        #expect(saved.config.paused)
+        #expect(!saved.config.agentEnabled)
+        #expect(SettingsReducer.reduce(&state, .committed(saved, change: change)).isEmpty)
+        #expect(state.configAvailable && state.snapshot == saved)
+        #expect(SettingsReducer.reduce(&state, .configLoaded(saved.config, history: saved.history)).isEmpty)
+        let peer = ConfigRepository(directory: repository.directory)
+        #expect(try peer.loadSnapshot() == saved)
+        #expect(try Data(contentsOf: backup) == damaged)
+        let undo = try #require(saved.history.undo)
+        #expect(try peer.commit(.restore(undo)).snapshot.config == .recoveredDefaults)
+        #expect(try Data(contentsOf: backup) == damaged)
+        try checkExplicitEnable(peer, damaged: damaged)
+    }
+
     @Test func coldStartQuarantinesMalformedSettings() throws {
         let repository = makeRepository()
         defer { try? FileManager.default.removeItem(at: repository.directory) }
@@ -98,8 +156,57 @@ import KineticInfrastructure
         let backup = repository.directory.appendingPathComponent("config.corrupt.json")
         let damaged = Data("{".utf8)
         try damaged.write(to: file)
-        #expect(try repository.loadSnapshot(quarantineCorruption: true) == ConfigSnapshot())
-        #expect(!FileManager.default.fileExists(atPath: file.path))
+        let peer = ConfigRepository(directory: repository.directory)
+        for (reader, quarantine) in [(repository, true), (peer, false), (peer, true)] {
+            let snapshot = try reader.loadSnapshot(quarantineCorruption: quarantine)
+            #expect(snapshot == ConfigSnapshot(config: .recoveredDefaults))
+            #expect(!FileManager.default.fileExists(atPath: file.path))
+            #expect(try Data(contentsOf: backup) == damaged)
+            var state = SettingsState(config: snapshot.config, status: AgentStatus(), history: snapshot.history)
+            #expect(SettingsReducer.reduce(&state, .started) == [.startObserving, .loadShortcutNames])
+            #expect(state.banner == .turnedOff)
+            for registration in [AgentRegistration.notRegistered, .enabled] {
+                for _ in 0..<4 {
+                    #expect(SettingsReducer.reduce(&state, .agentObserved(isRunning: false, registration: registration)).isEmpty)
+                }
+            }
+        }
+
+        let result = try peer.commit(.menu([.setPaused(true)]))
+        let saved = result.snapshot
+        #expect(result.changed)
+        #expect(saved.config.paused)
+        #expect(!saved.config.agentEnabled)
+        #expect(try repository.loadSnapshot() == saved)
+        #expect(try Data(contentsOf: backup) == damaged)
+        var state = SettingsState(config: KineticConfig(), status: AgentStatus(), configAvailable: false)
+        _ = SettingsReducer.reduce(&state, .agentObserved(isRunning: false, registration: .notRegistered))
+        #expect(SettingsReducer.reduce(&state, .configLoaded(saved.config, history: saved.history)).isEmpty)
+        #expect(state.configAvailable && state.snapshot == saved)
+        try checkExplicitEnable(repository, damaged: damaged)
+    }
+
+    @Test(arguments: [false, true]) func validPreferenceWinsOverBackup(enabled: Bool) throws {
+        let repository = makeRepository()
+        defer { try? FileManager.default.removeItem(at: repository.directory) }
+        let backup = repository.directory.appendingPathComponent("config.corrupt.json")
+        let damaged = Data("{".utf8)
+        try damaged.write(to: backup)
+        var config = KineticConfig()
+        config.agentEnabled = enabled
+        try ConfigRepository.exportData(config).write(to: repository.directory.appendingPathComponent("config.json"))
+        #expect(try repository.loadSnapshot().config == config)
+        #expect(try repository.loadSnapshot(quarantineCorruption: true).config == config)
+
+        var state = SettingsState(config: KineticConfig(), status: AgentStatus(), configAvailable: false)
+        _ = SettingsReducer.reduce(&state, .agentObserved(isRunning: false, registration: .notRegistered))
+        let change = ConfigChange.edit(.setPaused(true))
+        let saved = try repository.commit(change).snapshot
+        config.paused = true
+        #expect(saved.config == config)
+        #expect(SettingsReducer.reduce(&state, .committed(saved, change: change)) == (enabled ? [.ensureAgentRunning] : []))
+        #expect(SettingsReducer.reduce(&state, .configLoaded(saved.config, history: saved.history)).isEmpty)
+        #expect(try ConfigRepository(directory: repository.directory).loadSnapshot() == saved)
         #expect(try Data(contentsOf: backup) == damaged)
     }
 

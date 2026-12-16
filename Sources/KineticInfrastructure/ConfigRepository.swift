@@ -59,14 +59,15 @@ public struct ConfigRepository: Sendable {
         }
     }
 
+    private static var recoveredDocument: Document {
+        var config = KineticConfig()
+        config.agentEnabled = false
+        return Document(config: config)
+    }
+
     private func readDocument() throws -> Document {
-        let data: Data
-        do {
-            data = try Data(contentsOf: configURL)
-        } catch CocoaError.fileReadNoSuchFile {
-            return Document(config: KineticConfig())
-        }
-        return try Self.decodeDocument(data)
+        try committedConfig({ try Self.decodeDocument($0) }, missing: Document(config: KineticConfig()))
+            ?? Self.recoveredDocument
     }
 
     private func committedConfig<T>(_ decode: (Data) throws -> T, missing: T) throws -> T? {
@@ -86,7 +87,7 @@ public struct ConfigRepository: Sendable {
             return try readDocument()
         } catch is DecodingError {
             guard rename(configURL.path, backupURL.path) == 0 else { throw CocoaError(.fileWriteUnknown) }
-            return Document(config: KineticConfig())
+            return Self.recoveredDocument
         }
     }
 

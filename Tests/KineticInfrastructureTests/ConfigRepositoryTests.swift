@@ -746,8 +746,8 @@ import Testing
 
         let malformed = Data("{".utf8)
         try malformed.write(to: configURL)
-        #expect(agent.loadConfig() == KineticConfig())
-        #expect(settings.loadConfig() == KineticConfig())
+        #expect(agent.loadConfig() == .recoveredDefaults)
+        #expect(settings.loadConfig() == .recoveredDefaults)
         #expect(try Data(contentsOf: backupURL) == malformed)
         #expect(!FileManager.default.fileExists(atPath: configURL.path))
         status.profile = .shared
@@ -935,7 +935,7 @@ import Testing
         let repository = makeRepository()
         let configURL = repository.directory.appendingPathComponent("config.json")
         try Data("not json".utf8).write(to: configURL)
-        #expect(repository.loadConfig() == KineticConfig())
+        #expect(repository.loadConfig() == .recoveredDefaults)
         let backup = repository.directory.appendingPathComponent("config.corrupt.json")
         #expect(FileManager.default.fileExists(atPath: backup.path))
     }
@@ -951,10 +951,10 @@ import Testing
 
         await withTaskGroup(of: Void.self) { group in
             for reader in [agent, settings, agent, settings] {
-                group.addTask { #expect(reader.loadConfig() == KineticConfig()) }
+                group.addTask { #expect(reader.loadConfig() == .recoveredDefaults) }
             }
         }
-        #expect(settings.loadConfig() == KineticConfig())
+        #expect(settings.loadConfig() == .recoveredDefaults)
         #expect(try Data(contentsOf: backupURL) == malformed)
         #expect(!FileManager.default.fileExists(atPath: configURL.path))
     }
