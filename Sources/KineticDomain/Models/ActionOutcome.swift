@@ -22,6 +22,8 @@ public enum ActionFailure: Codable, Equatable, Sendable {
 
     public static let missionControlPath = "System Settings → Keyboard → Keyboard Shortcuts → Mission Control"
 
+    private static let dictationPath = "System Settings → Keyboard → Dictation → Shortcut"
+
     public var guidance: String {
         switch self {
         case let .desktopDisabled(number):
@@ -30,6 +32,10 @@ public enum ActionFailure: Codable, Equatable, Sendable {
             "Kinetic couldn’t read ‘Switch to Desktop \(number)’. Check \(Self.missionControlPath)."
         case .invalidDesktop:
             "Choose a desktop numbered 1 through 16 for this binding."
+        case let .shortcutDisabled(title) where title == KineticAction.dictation.title:
+            "The Dictation shortcut is off. Choose a shortcut in \(Self.dictationPath), then try again."
+        case let .shortcutUnavailable(title) where title == KineticAction.dictation.title:
+            "Kinetic couldn’t read the Dictation shortcut. Check \(Self.dictationPath)."
         case let .shortcutDisabled(title):
             "The shortcut for ‘\(title)’ is off. Check Keyboard Shortcuts in System Settings, then try again."
         case let .shortcutUnavailable(title):
@@ -39,7 +45,7 @@ public enum ActionFailure: Codable, Equatable, Sendable {
         case .unsupportedClick:
             "Use a mouse button binding for this click."
         case .openFailed:
-            "Kinetic couldn’t open the app. Check that you can open it, then try again."
+            "The macOS open tool failed. Try opening the app from Finder."
         case .shortcutLaunchFailed:
             "Kinetic couldn’t start the shortcuts tool. Try running the shortcut in Shortcuts."
         case .shortcutFailed:

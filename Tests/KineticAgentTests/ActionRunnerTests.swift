@@ -132,6 +132,24 @@ struct ActionRunnerTests {
         #expect(fixture.events.isEmpty && results.last == .failed(.inputUnavailable))
     }
 
+    @Test func dictationFailureRouting() {
+        let fixture = RunnerFixture()
+        let runner = fixture.runner()
+        let cases: [([String: Any], ActionFailure)] = [
+            (["164": ["enabled": false]], .shortcutDisabled("Dictation")),
+            ([:], .shortcutUnavailable("Dictation")),
+            (["164": ["enabled": 2]], .shortcutUnavailable("Dictation")),
+        ]
+        for (entries, failure) in cases {
+            fixture.entries = entries
+            fixture.beeps = 0
+            var results: [ActionOutcome] = []
+            runner.run(.dictation, at: nil) { results.append($0) }
+            #expect(results == [.failed(failure)])
+            #expect(fixture.events.isEmpty && fixture.constructions == 0 && fixture.beeps == 1)
+        }
+    }
+
     @Test func hotkeyFallbacks() {
         let fixture = RunnerFixture()
         let runner = fixture.runner()

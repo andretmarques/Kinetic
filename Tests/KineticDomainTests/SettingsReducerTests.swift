@@ -486,6 +486,40 @@ extension SettingsReducerTests {
         #expect(ActionFailure.desktopUnavailable(16).guidance == "Kinetic couldn’t read ‘Switch to Desktop 16’. Check System Settings → Keyboard → Keyboard Shortcuts → Mission Control.")
     }
 
+    @Test func dictationGuidance() {
+        #expect(ActionFailure.shortcutDisabled("Dictation").guidance == "The Dictation shortcut is off. Choose a shortcut in System Settings → Keyboard → Dictation → Shortcut, then try again.")
+        #expect(ActionFailure.shortcutUnavailable("Dictation").guidance == "Kinetic couldn’t read the Dictation shortcut. Check System Settings → Keyboard → Dictation → Shortcut.")
+    }
+
+    @Test func openFailureGuidance() {
+        #expect(ActionFailure.openFailed.guidance == "The macOS open tool failed. Try opening the app from Finder.")
+    }
+
+    @Test func liveActionGuidanceSurvivesSavedMouseChange() {
+        var live = AgentStatus(eventTapActive: true, accessibilityGranted: true, devices: [mouse])
+        live.profile = .shared
+        live.actionFailure = .desktopDisabled(2)
+        var state = makeState()
+        state.section = .keyboard
+        _ = SettingsReducer.reduce(&state, .agentObserved(isRunning: true, registration: .enabled))
+        let refresh = UUID()
+        _ = SettingsReducer.reduce(&state, .beginProfile(refresh, purpose: .refresh, deadline: 2))
+        _ = SettingsReducer.reduce(&state, .confirmProfile(refresh, live, now: 1))
+        #expect(state.liveProfile == .shared)
+        #expect(state.actionGuidance == live.actionFailure?.guidance)
+
+        let edit = ConfigEdit.setPointerSpeed(mouse: mouse.key, 4)
+        #expect(SettingsReducer.reduce(&state, .edit(edit)) == [.persist(edit)])
+        #expect(state.config.mice[mouse.key]?.pointer.speed == 4)
+        #expect(state.liveProfile == .unavailable)
+        #expect(state.actionGuidance == live.actionFailure?.guidance)
+
+        _ = SettingsReducer.reduce(&state, .statusLoaded(live, live: true))
+        #expect(state.liveProfile == .unavailable)
+        #expect(state.actionGuidance == live.actionFailure?.guidance)
+        #expect(state.section == .keyboard && state.selectedMouseKey == KineticConfig.allMiceKey)
+    }
+
     @Test func liveGuidance() {
         var live = AgentStatus(eventTapActive: true, accessibilityGranted: true, inputMonitoringGranted: true)
         live.profile = .noMouse
