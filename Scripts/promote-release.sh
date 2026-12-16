@@ -35,5 +35,19 @@ if [[ "$sha" == "$main_sha" ]]; then
 fi
 require_ahead_of_main "$sha" "$main_sha"
 require_newer_build "$sha" "$main_sha" main
-git push --quiet origin "$sha:refs/heads/main"
+
+# Check the base Git advertises before it sends the update.
+hooks=$(mktemp -d "${TMPDIR:-/tmp}/kinetic-promotion.XXXXXXXX")
+trap 'rm -rf "$hooks"' EXIT
+cat >"$hooks/pre-push" <<'HOOK'
+#!/bin/bash
+while read -r local_ref local_sha remote_ref remote_sha; do
+    if [[ "$remote_ref" != refs/heads/main || "$remote_sha" != "$EXPECTED_MAIN" ]]; then
+        echo "origin/main changed during promotion. Rerun promotion for this release." >&2
+        exit 1
+    fi
+done
+HOOK
+chmod +x "$hooks/pre-push"
+EXPECTED_MAIN="$main_sha" git -c "core.hooksPath=$hooks" push --quiet origin "$sha:refs/heads/main"
 echo "Promoted $tag to main at $sha."

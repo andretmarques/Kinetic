@@ -562,7 +562,7 @@ retry() (
     cat > "$fixture/bin/git" <<'SHIM'
 #!/bin/bash
 set -euo pipefail
-if [[ "$1" == push ]]; then
+if [[ "$1" == push || ( "$1" == -c && "${3:-}" == push ) ]]; then
     echo "$*" >>"$FIXTURE/push.log"
     if [[ -s "$FIXTURE/competitor" ]]; then
         "$REAL_GIT" push -q origin "$(cat "$FIXTURE/competitor"):refs/heads/main"
@@ -575,9 +575,34 @@ SHIM
     reject 'rejected' Scripts/promote-release.sh "$tag"
     [[ $(remote_main) == "$newer" ]] || fail "promotion overwrote a competing push"
 
-    # Restore the initial state to model a different interrupted run.
-    rm "$fixture/competitor"
-    "$REAL_GIT" push -q --force origin "$main:refs/heads/main"
+    restore_main() {
+        git --git-dir="$fixture/origin.git" update-ref refs/heads/main "$main" "$(cat "$fixture/competitor")"
+        rm "$fixture/competitor"
+    }
+    restore_main
+
+    local higher lower
+    version alpha-2.1 8
+    git add Packaging ReleaseNotes
+    git commit -qm 'competing build 8'
+    higher=$(git rev-parse HEAD)
+    version alpha-2.2 7
+    git add Packaging ReleaseNotes
+    git commit -qm 'descendant build 7'
+    lower=$(git rev-parse HEAD)
+    git tag alpha-2.2
+    git push -q origin dev refs/tags/alpha-2.2
+    git merge-base --is-ancestor "$higher" "$lower" || fail "build 7 must descend from build 8"
+    release_json alpha-2.2 "$lower" 43 false | jq '[ [.] ]' >"$fixture/releases.json"
+    [[ $(remote_main) == "$main" ]] || fail "race must start at build 6"
+    echo "$higher" >"$fixture/competitor"
+    reject 'origin/main changed during promotion' Scripts/promote-release.sh alpha-2.2
+    [[ $(remote_main) == "$higher" ]] || fail "promotion replaced build 8 with build 7"
+    reject 'greater than on main' Scripts/promote-release.sh alpha-2.2
+    [[ $(remote_main) == "$higher" ]] || fail "retry regressed main"
+
+    restore_main
+    release_json "$tag" "$candidate" 42 false | jq '[ [.] ]' >"$fixture/releases.json"
     : >"$fixture/push.log"
     GITHUB_EVENT_NAME=workflow_dispatch TAG=$tag GITHUB_SHA=$newer RELEASE_ID='' promotion_step
     GITHUB_EVENT_NAME=workflow_dispatch TAG=$tag GITHUB_SHA=$newer RELEASE_ID='' promotion_step
