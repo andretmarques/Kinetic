@@ -103,7 +103,7 @@ struct OnboardingView: View {
                 .multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
-            Label("It never records what you type and has no network code.", systemImage: "lock.fill")
+            Label("Kinetic never records what you type. It contacts GitHub when you check for updates.", systemImage: "lock.fill")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
