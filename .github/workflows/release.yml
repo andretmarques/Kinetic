@@ -1,0 +1,89 @@
+name: Draft release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Committed app version
+        type: string
+        required: true
+      commit:
+        description: Full SHA of the candidate on dev
+        type: string
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: draft-release-${{ inputs.version }}
+
+jobs:
+  draft:
+    if: github.ref == 'refs/heads/dev'
+    runs-on: macos-26
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Validate the pinned candidate
+        id: candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          COMMIT: ${{ inputs.commit }}
+        run: Scripts/draft-release.sh candidate "$VERSION" "$COMMIT"
+
+      - name: Run tests
+        if: steps.candidate.outputs.mode == 'build'
+        run: swift test
+
+      - name: Build
+        if: steps.candidate.outputs.mode == 'build'
+        run: ./build.sh release
+
+      - uses: actions/checkout@v4
+        if: steps.candidate.outputs.mode == 'build'
+        with:
+          repository: andretmarques/debut
+          ref: 1033b462c4570f9a3f342b8bb2913e5c59b5112c
+          path: .debut
+          persist-credentials: false
+
+      - name: Build Debut
+        if: steps.candidate.outputs.mode == 'build'
+        run: swift build -c release --package-path .debut
+
+      - name: Prepare the signing keychain
+        if: steps.candidate.outputs.mode == 'build'
+        env:
+          DEBUT_CERT_P12: ${{ secrets.DEBUT_CERT_P12 }}
+          DEBUT_CERT_PASSWORD: ${{ secrets.DEBUT_CERT_PASSWORD }}
+        run: .debut/.build/release/debut ci-keychain
+
+      - name: Sign, notarize and verify the DMG
+        id: package
+        if: steps.candidate.outputs.mode == 'build'
+        env:
+          DEBUT_KEY_ID: ${{ secrets.DEBUT_KEY_ID }}
+          DEBUT_ISSUER_ID: ${{ secrets.DEBUT_ISSUER_ID }}
+          DEBUT_KEY: ${{ secrets.DEBUT_KEY }}
+          VERSION: ${{ inputs.version }}
+        run: Scripts/draft-release.sh package .debut/.build/release/debut "$VERSION" "$RUNNER_TEMP/Kinetic.dmg"
+
+      - name: Upload the verified draft
+        if: steps.package.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.candidate.outputs.tag }}
+          COMMIT: ${{ inputs.commit }}
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          Scripts/draft-release.sh upload "$TAG" "$COMMIT" "$RUNNER_TEMP/Kinetic.dmg"

@@ -142,6 +142,10 @@ open build/Kinetic.app
 
 macOS asks you to approve the permissions again after each rebuild.
 
+## Contribute
+
+Open pull requests against `dev`. See the [release instructions](CLAUDE.md#release) for preparing a version, publishing a verified DMG and advancing `main`.
+
 ## Good to know
 
 - **Several mice at once:** pointer speed is set per mouse, but scrolling and buttons use your "All Mice" settings.

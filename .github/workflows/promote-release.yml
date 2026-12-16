@@ -1,0 +1,37 @@
+name: Promote release
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Exact published tag to reconcile
+        type: string
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  promote:
+    if: github.event_name == 'release' || github.ref == 'refs/heads/dev'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+
+      - name: Advance main to the released commit
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+          RELEASE_ID: ${{ github.event.release.id }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == release ]]; then
+              Scripts/promote-release.sh "$TAG" "$GITHUB_SHA" "$RELEASE_ID"
+          else
+              Scripts/promote-release.sh "$TAG"
+          fi

@@ -1,50 +1,32 @@
-# Every push to main is tested and built. A release tag also signs, notarizes and publishes the
-# DMG through Debut; Scripts/release.sh creates those tags.
-name: Build and release
+name: Build
 
 on:
+  pull_request:
+    branches: [dev]
   push:
-    branches: [main]
-    tags: ["v*", "alpha-*", "beta-*"]
+    branches: [dev]
   workflow_dispatch:
 
 permissions:
-  contents: write # publishing the release
+  contents: read
 
 jobs:
   build:
+    name: Verify
     runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Show toolchain
         run: swift --version && xcodebuild -version
 
-      - name: Check the tag matches the app version
-        if: startsWith(github.ref, 'refs/tags/')
-        id: tag
-        run: |
-          VERSION=$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' Packaging/Kinetic-Info.plist)
-          TAG_VERSION="${GITHUB_REF_NAME#v}"
-          if [[ "$TAG_VERSION" != "$VERSION" ]]; then
-            echo "::error::Tag $GITHUB_REF_NAME doesn't match app version $VERSION. Delete the tag (git push origin :refs/tags/$GITHUB_REF_NAME), then tag again with Scripts/release.sh."
-            exit 1
-          fi
-          echo "version=$TAG_VERSION" >> "$GITHUB_OUTPUT"
+      - name: Run release workflow fixtures
+        run: bash Scripts/release-workflow.test.sh all
 
       - name: Run tests
         run: swift test
 
       - name: Build
         run: ./build.sh release
-
-      - name: Release
-        if: startsWith(github.ref, 'refs/tags/')
-        uses: andretmarques/debut@1033b462c4570f9a3f342b8bb2913e5c59b5112c # v0.1.1
-        with:
-          version: ${{ steps.tag.outputs.version }}
-          key-id: ${{ secrets.DEBUT_KEY_ID }}
-          issuer-id: ${{ secrets.DEBUT_ISSUER_ID }}
-          key: ${{ secrets.DEBUT_KEY }}
-          certificate: ${{ secrets.DEBUT_CERT_P12 }}
-          certificate-password: ${{ secrets.DEBUT_CERT_PASSWORD }}
