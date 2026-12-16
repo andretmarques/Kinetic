@@ -24,36 +24,43 @@ public final class UpdateMonitor {
     private let checker: UpdateCheck
     private let defaults: UserDefaults
     private let now: () -> Date
+    private let monotonicNow: () -> ContinuousClock.Instant
     private let sleep: (Duration) async throws -> Void
     private(set) var request: Task<Void, Never>?
     @ObservationIgnored private(set) var predecessor: Task<Void, Never>?
     @ObservationIgnored private(set) var schedule: Task<Void, Never>?
+    @ObservationIgnored private var deadline: ContinuousClock.Instant?
 
     public convenience init(installed: String) {
         self.init(installed: installed, checker: UpdateCheck(), defaults: .standard,
-                  now: { .now }, sleep: { try await Task.sleep(for: $0) })
+                  now: { .now }, monotonicNow: { ContinuousClock.now },
+                  sleep: { try await Task.sleep(for: $0) })
     }
 
     init(installed: String, checker: UpdateCheck, defaults: UserDefaults,
-         now: @escaping () -> Date, sleep: @escaping (Duration) async throws -> Void) {
+         now: @escaping () -> Date, monotonicNow: @escaping () -> ContinuousClock.Instant,
+         sleep: @escaping (Duration) async throws -> Void) {
         self.installed = installed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Unknown" : installed
         self.checker = checker
         self.defaults = defaults
         self.now = now
+        self.monotonicNow = monotonicNow
         self.sleep = sleep
     }
 
     public func start() {
         guard schedule == nil, hasKnownInstalledVersion else { return }
-        schedule = Task { [weak self, sleep] in
+        if deadline == nil { deadline = monotonicNow().advanced(by: persistedDelay) }
+        schedule = Task { [weak self, monotonicNow, sleep] in
             while !Task.isCancelled {
                 if let request = self?.request {
                     await request.value
                     continue
                 }
-                guard let remaining = self?.secondsUntilDue else { return }
-                if remaining > 0 {
-                    do { try await sleep(.seconds(remaining)) }
+                guard let deadline = self?.deadline else { return }
+                let remaining = monotonicNow().duration(to: deadline)
+                if remaining > .zero {
+                    do { try await sleep(remaining) }
                     catch { return }
                 } else {
                     self?.beginCheck(manual: false)
@@ -78,15 +85,16 @@ public final class UpdateMonitor {
 
     private var attemptKey: String { "Kinetic.updateAttempt.\(installed)" }
 
-    private var secondsUntilDue: TimeInterval {
-        guard let lastAttempt = defaults.object(forKey: attemptKey) as? Date else { return 0 }
+    private var persistedDelay: Duration {
+        guard let lastAttempt = defaults.object(forKey: attemptKey) as? Date else { return .zero }
         let elapsed = now().timeIntervalSince(lastAttempt)
-        guard elapsed.isFinite, elapsed >= 0 else { return 0 }
-        return Self.interval - elapsed
+        guard elapsed.isFinite, elapsed >= 0 else { return .zero }
+        return .seconds(max(0, Self.interval - elapsed))
     }
 
     private func beginCheck(manual: Bool) {
         guard schedule != nil, request == nil else { return }
+        deadline = monotonicNow().advanced(by: .seconds(Self.interval))
         defaults.set(now(), forKey: attemptKey)
         if manual { result = .idle }
         request = Task { [weak self, checker, installed, predecessor] in

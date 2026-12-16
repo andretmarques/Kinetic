@@ -355,6 +355,34 @@ import Testing
     }
 
     @MainActor
+    @Test func wallClockRollbackAfterManualCheck() async throws {
+        let context = MonitorContext()
+        defer { context.clean() }
+        let recorder = RequestRecorder()
+        let monitor = context.makeMonitor(checker: UpdateCheck { request in
+            _ = await recorder.record(request)
+            return (Data("[]".utf8), Self.response(for: request))
+        })
+        defer { monitor.stop() }
+        monitor.start()
+        let initialDelay = await context.clock.nextSleep()
+        #expect(initialDelay == .seconds(86_400))
+        var counts = [await recorder.requests.count]
+
+        context.clock.elapsed = 86_399
+        context.clock.now = Date(timeIntervalSinceReferenceDate: 86_399)
+        try await context.run(monitor, automatic: false)
+        counts.append(await recorder.requests.count)
+
+        for elapsed: TimeInterval in [86_400, 172_798, 172_799] {
+            context.clock.wake(at: elapsed, wallTime: elapsed - 2)
+            _ = await context.clock.nextSleep()
+            counts.append(await recorder.requests.count)
+        }
+        #expect(counts == [1, 2, 2, 2, 3])
+    }
+
+    @MainActor
     @Test func relaunchThrottle() async throws {
         for manual in [false, true] {
             let context = MonitorContext()
@@ -602,7 +630,8 @@ import Testing
 
         func makeMonitor(installed: String = "beta-1", checker: UpdateCheck) -> UpdateMonitor {
             UpdateMonitor(installed: installed, checker: checker, defaults: defaults,
-                          now: { self.clock.now }, sleep: clock.sleep)
+                          now: { self.clock.now }, monotonicNow: { self.clock.instant },
+                          sleep: clock.sleep)
         }
 
         func stop(_ monitor: UpdateMonitor) async {
@@ -626,6 +655,9 @@ import Testing
     @MainActor
     private final class ManualClock {
         var now = Date(timeIntervalSinceReferenceDate: 0)
+        var elapsed: TimeInterval = 0
+        private let origin = ContinuousClock.now
+        var instant: ContinuousClock.Instant { origin.advanced(by: .seconds(elapsed)) }
         private var sleeper: (id: UUID, continuation: CheckedContinuation<Void, any Error>)?
         private let delays = AsyncStream<Duration>.makeStream()
         private lazy var iterator = delays.stream.makeAsyncIterator()
@@ -654,8 +686,9 @@ import Testing
             return delay
         }
 
-        func wake(at seconds: TimeInterval) {
-            now = Date(timeIntervalSinceReferenceDate: seconds)
+        func wake(at seconds: TimeInterval, wallTime: TimeInterval? = nil) {
+            elapsed = seconds
+            now = Date(timeIntervalSinceReferenceDate: wallTime ?? seconds)
             let previous = sleeper
             sleeper = nil
             previous?.continuation.resume()
