@@ -128,6 +128,7 @@ Click any key in the grid to give it a different action. F-key settings apply to
 - **Show menu bar icon** adds a panel with quick switches for Kinetic, reverse scroll, acceleration and F-keys, plus a pointer speed slider. **Open active profile** in the panel opens Settings to that profile in **Scrolling**. The **Settings** tile opens the window as usual. Turn the icon off to use the least memory.
 - **Devices** lists what's connected. Some keyboards, mice and wireless receivers report themselves as both, so turn off whichever one yours isn't.
 - **Export** and **Import** move your settings to another Mac, **Reset to Defaults** clears them, and **Show setup again** reruns the setup.
+- **Updates** checks GitHub when Settings opens if a check is due, then once a day while the window stays open. Use **Check for Updates** to check again at any time. When an update is available, the badge beside **General** takes you to its version and **View Release on GitHub**, which opens that release’s page.
 
 ## Run it locally
 

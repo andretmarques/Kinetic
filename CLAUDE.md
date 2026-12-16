@@ -18,6 +18,8 @@ A macOS 26 app that makes a PC mouse and keyboard feel native on the Mac ([READM
 | `ReleaseNotes/` | One file per release, named after its version (the tag without a leading `v`) | [ReleaseNotes](ReleaseNotes) |
 | CI | Verifies pull requests into `dev` and pushes to `dev` | [.github/workflows/build.yml](.github/workflows/build.yml) |
 
+[The Settings window](Sources/Kinetic/App/KineticApp.swift) owns the [update monitor](Sources/KineticInfrastructure/UpdateMonitor.swift). The monitor uses the [GitHub release lookup](Sources/KineticInfrastructure/UpdateCheck.swift) for automatic and manual checks.
+
 ## Commands
 
 - Test: `swift test`. On a Mac with Command Line Tools and no Xcode, the macro plugins are not found, so run `SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.sdk swift test -Xswiftc -plugin-path -Xswiftc /Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/testing`.

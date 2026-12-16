@@ -3,31 +3,30 @@ import KineticInfrastructure
 import SwiftUI
 
 struct GeneralView: View {
-    private enum UpdateState {
-        case idle, checking, current, available(UpdateCheck.Release), failed
-    }
-
+    @Binding var updatesRequest: Int
     @Environment(SettingsStore.self) private var store
+    @Environment(UpdateMonitor.self) private var updates
     @State private var isConfirmingReset = false
-    @State private var updateState = UpdateState.idle
+    @FocusState private var releaseLinkFocused: Bool
 
     var body: some View {
-        Form {
-            agentSection
-            permissionsSection
-            devicesSection
-            settingsFileSection
-            updatesSection
+        ScrollViewReader { reader in
+            Form {
+                agentSection
+                permissionsSection
+                devicesSection
+                settingsFileSection
+                updatesSection
+            }
+            .formStyle(.grouped)
+            .onChange(of: updatesRequest, initial: true) {
+                guard updatesRequest != 0 else { return }
+                reader.scrollTo("updates", anchor: .top)
+                releaseLinkFocused = updates.release != nil
+                updatesRequest = 0
+            }
         }
-        .formStyle(.grouped)
         .navigationTitle("General")
-        .task(id: isChecking) { [isChecking] in
-            guard isChecking, !Task.isCancelled else { return }
-            await checkForUpdates()
-        }
-        .onDisappear {
-            if isChecking { updateState = .idle }
-        }
         .confirmationDialog("Reset all Kinetic settings?", isPresented: $isConfirmingReset) {
             Button("Reset", role: .destructive) {
                 store.send(.resetToDefaults)
@@ -137,33 +136,22 @@ struct GeneralView: View {
         }
     }
 
-    private var installedVersion: String {
-        guard let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
-              !version.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        else { return "Unknown" }
-        return version
-    }
-
-    private var isChecking: Bool {
-        if case .checking = updateState { return true }
-        return false
-    }
-
     private var updatesSection: some View {
-        Section("Updates") {
-            LabeledContent("Installed version", value: installedVersion)
+        Section {
+            LabeledContent("Installed version", value: updates.installed)
+                .id("updates")
             Button("Check for Updates") {
-                guard !isChecking else { return }
-                updateState = .checking
+                updates.checkNow()
             }
-            .disabled(isChecking)
+            .disabled(updates.isChecking)
 
-            switch updateState {
-            case .idle:
-                EmptyView()
-            case .checking:
+            if updates.isChecking {
                 Text("Checking…")
                     .foregroundStyle(.secondary)
+            }
+            switch updates.result {
+            case .idle:
+                EmptyView()
             case .current:
                 Text("Kinetic is up to date.")
                     .foregroundStyle(.secondary)
@@ -171,21 +159,16 @@ struct GeneralView: View {
                 Text("Kinetic \(release.tag) is available.")
                     .foregroundStyle(.secondary)
                 Link("View Release on GitHub", destination: release.url)
+                    .focused($releaseLinkFocused)
             case .failed:
                 Text("Couldn’t check for updates. Try again.")
                     .foregroundStyle(.secondary)
             }
-        }
-    }
-
-    private func checkForUpdates() async {
-        do {
-            let release = try await UpdateCheck().check(installed: installedVersion)
-            guard !Task.isCancelled, isChecking else { return }
-            updateState = release.map(UpdateState.available) ?? .current
-        } catch {
-            guard !Task.isCancelled, isChecking else { return }
-            updateState = .failed
+        } header: {
+            Text("Updates")
+        } footer: {
+            Text("Settings checks GitHub once a day while open. You can also check now.")
+                .foregroundStyle(.secondary)
         }
     }
 }
