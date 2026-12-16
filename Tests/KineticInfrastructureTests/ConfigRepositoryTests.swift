@@ -28,7 +28,7 @@ import Testing
         #expect(config.keyboard.fKeyMode == .standard)
     }
 
-    @Test @MainActor func menuCommitWins() throws {
+    @Test(arguments: [true, false]) @MainActor func menuCommitWins(nestedLoad: Bool) throws {
         let settings = makeRepository()
         let agent = ConfigRepository(directory: settings.directory)
         let mouse = DeviceInfo(kind: .mouse, vendorID: 1, productID: 2, name: "A", isApple: false, isBuiltIn: false)
@@ -48,7 +48,7 @@ import Testing
                 do {
                     try settings.update(.setDeviceHidden(key: mouse.key, true))
                     let committed = try agent.update(edit)
-                    store.send(.configLoaded(committed))
+                    if nestedLoad { store.send(.configLoaded(committed)) }
                 } catch {
                     Issue.record(error)
                 }
@@ -79,7 +79,7 @@ import Testing
     }
 
     @Test @MainActor func menuFinishAppliesDiskAfterEveryWrite() throws {
-        for skipWrites in [false, true] {
+        for failedWrites: Set<Int> in [[], [1, 2, 3], [2]] {
             let repository = makeRepository()
             let mice = (1...2).map {
                 DeviceInfo(kind: .mouse, vendorID: $0, productID: 1, name: "Mouse", isApple: false, isBuiltIn: false)
@@ -94,7 +94,7 @@ import Testing
                 switch effect {
                 case let .persist(edit):
                     operations.append("persist")
-                    if !skipWrites, (try? repository.update(edit)) == nil {
+                    if !failedWrites.contains(operations.count), (try? repository.update(edit)) == nil {
                         Issue.record("Could not save menu edit")
                     }
                 case .finishMenu:
@@ -113,10 +113,10 @@ import Testing
             }
             store.send(.menu(.setPointerSpeed(4)))
             #expect(operations == ["persist", "persist", "persist", "finish", "apply", "render"])
-            for mouse in mice {
-                #expect(store.state.config.mice[mouse.key]?.pointer.speed == (skipWrites ? 8 : 4))
+            for (index, mouse) in mice.enumerated() {
+                #expect(store.state.config.mice[mouse.key]?.pointer.speed == (failedWrites.contains(index + 2) ? 8 : 4))
             }
-            #expect(store.state.config.mice["*"]?.pointer.speed == (skipWrites ? 10 : 4))
+            #expect(store.state.config.mice["*"]?.pointer.speed == (failedWrites.contains(1) ? 10 : 4))
         }
     }
 
@@ -124,6 +124,7 @@ import Testing
         let repository = makeRepository()
         let legacy = #"{"eventTapActive":true,"accessibilityGranted":true,"inputMonitoringGranted":true,"devices":[],"fnLocked":false,"secureInputOn":false}"#
         let file = repository.directory.appendingPathComponent("status.json")
+        #expect(repository.loadStatus() == AgentStatus())
         try Data(legacy.utf8).write(to: file)
         #expect(repository.loadStatus().eventTapActive)
         #expect(repository.loadStatus().profile == nil)
@@ -132,44 +133,190 @@ import Testing
             status.profile = profile
             try repository.saveStatus(status)
             #expect(repository.loadStatus() == status)
+            status.writerPID = 42
+            status.writer = UUID()
+            status.requestID = UUID()
+            try repository.saveStatus(status)
+            #expect(repository.loadStatus() == status)
         }
         try Data("{".utf8).write(to: file)
         #expect(repository.loadStatus() == AgentStatus())
     }
 
-    @Test func profileHandoff() throws {
-        let directory = makeRepository().directory
-        let bundle = directory.appendingPathComponent("Kinetic.app")
-        let first = ProfileOpen(bundle: bundle, clickedAt: 10)
-        let second = ProfileOpen(bundle: bundle, clickedAt: 11)
-        #expect(!first.isReady(in: directory))
-        #expect(!ProfileOpen.consume(first.id, in: directory))
-        #expect(!first.markReady(in: directory, current: second.id, now: 11))
-        #expect(!first.markReady(in: directory, current: first.id, now: 15))
-        #expect(first.markReady(in: directory, current: first.id, now: 11))
-        let wake = try #require(AgentChannel.encode(first))
-        let claimed = try #require(AgentChannel.decode(ProfileOpen.self, from: wake))
-        #expect(claimed.isValid(for: bundle, now: 14.99))
-        #expect(!claimed.isValid(for: bundle, now: 15))
-        #expect(!claimed.isValid(for: bundle, now: 9))
-        #expect(!claimed.isValid(for: directory, now: 11))
-        #expect(AgentChannel.decode(ProfileOpen.self, from: "{") == nil)
-        #expect(claimed.isReady(in: directory))
+    @Test func profileHandoff() async throws {
+        let agent = makeRepository()
+        let settings = ConfigRepository(directory: agent.directory, profileAgentPIDs: { [42] })
+        let bundle = agent.directory.appendingPathComponent("Kinetic.app")
+        let writer = UUID()
+        let nonce = UUID()
+        try ConfigRepository.exportData(KineticConfig()).write(to: agent.directory.appendingPathComponent("config.json"))
+        var status = AgentStatus(eventTapActive: true, devices: [
+            DeviceInfo(kind: .mouse, vendorID: 1, productID: 2, name: "A", isApple: false, isBuiltIn: false),
+        ])
+        status.profile = .shared
+        status.writer = writer
+        status.writerPID = 42
+        status.requestID = nonce
+        try agent.saveStatus(status)
 
-        first.revoke(in: directory)
-        #expect(!ProfileOpen.consume(claimed.id, in: directory))
-        #expect(second.markReady(in: directory, current: second.id, now: 11))
-        #expect(ProfileOpen.consume(second.id, in: directory))
-        #expect(!ProfileOpen.consume(second.id, in: directory))
+        let first = try agent.beginProfile(for: bundle, writer: writer, now: 10)
+        #expect(settings.readyProfile(for: bundle, now: 11) == nil)
+        #expect(try settings.takeProfile(first, for: bundle, nonce: nonce, deadline: 13, now: 11) == nil)
+        #expect(try !agent.markReady(first, now: 9))
+        #expect(try !agent.markReady(first, now: 15))
+        #expect(try agent.markReady(first, now: 11))
+        let ready = try #require(settings.readyProfile(for: bundle, now: 14.99))
+        let slot = agent.directory.appendingPathComponent(".profile-open.json")
+        let attributes = try FileManager.default.attributesOfItem(atPath: slot.path)
+        #expect(attributes[.posixPermissions] as? Int == 0o600)
+        try FileManager.default.createDirectory(at: bundle, withIntermediateDirectories: false)
+        let alias = agent.directory.appendingPathComponent("Alias.app")
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: bundle)
+        #expect(settings.readyProfile(for: alias, now: 11) == ready)
+        #expect(settings.readyProfile(for: bundle, now: 9) == nil)
+        #expect(settings.readyProfile(for: bundle, now: 15) == nil)
+        #expect(settings.readyProfile(for: agent.directory, now: 11) == nil)
+        #expect(try settings.takeProfile(ready, for: agent.directory, nonce: nonce, deadline: 13, now: 11) == nil)
+        #expect(try settings.takeProfile(ready, for: bundle, nonce: nonce, deadline: 13, now: 13) == nil)
+        var samples = [12.0, 15.0].makeIterator()
+        func sampleUptime() -> TimeInterval { samples.next() ?? 15 }
+        #expect(try settings.takeProfile(ready, for: bundle, nonce: nonce, deadline: 16, now: sampleUptime()) == nil)
 
-        let read = ProfileRead(id: UUID(), generation: claimed.id, startup: false)
-        let cached = AgentStatus(eventTapActive: true)
-        let digest = try #require(AgentChannel.digest(cached))
-        let confirmation = ProfileConfirmation(id: read.id, digest: digest)
-        let payload = try #require(AgentChannel.encode(confirmation))
-        #expect(AgentChannel.decode(ProfileConfirmation.self, from: payload)?.id == read.id)
-        #expect(AgentChannel.decode(ProfileConfirmation.self, from: payload)?.digest == AgentChannel.digest(cached))
-        #expect(digest != AgentChannel.digest(AgentStatus()))
+        let cancelled = try agent.beginProfile(for: bundle, writer: writer, now: 11)
+        try settings.discardProfile(for: bundle, through: 11)
+        #expect(try !agent.markReady(cancelled, now: 12))
+
+        // Give the replacement the same fields so the ID alone distinguishes the two.
+        let replacement = try agent.beginProfile(for: bundle, writer: writer, now: 10)
+        #expect(try !agent.markReady(first, now: 12))
+        #expect(try agent.markReady(replacement, now: 12))
+        try agent.revokeProfile(writer: writer, id: first.id)
+        try settings.discardProfile(for: bundle, through: 9)
+        #expect(try settings.takeProfile(ready, for: bundle, nonce: nonce, deadline: 13, now: 12) == nil)
+        let next = try #require(settings.readyProfile(for: bundle, now: 12))
+        #expect(next.id == replacement.id)
+
+        async let left = settings.takeProfile(next, for: bundle, nonce: nonce, deadline: 13, now: 12) != nil
+        async let right = settings.takeProfile(next, for: bundle, nonce: nonce, deadline: 13, now: 12) != nil
+        let results = try await (left, right)
+        #expect(results.0 != results.1)
+        #expect(try settings.takeProfile(next, for: bundle, nonce: nonce, deadline: 13, now: 12) == nil)
+
+        let queued = try agent.beginProfile(for: bundle, writer: writer, now: 12)
+        #expect(try agent.markReady(queued, now: 12))
+        let queuedReady = try #require(settings.readyProfile(for: bundle, now: 12))
+        try agent.revokeProfile(writer: writer, id: nil)
+        #expect(try settings.takeProfile(queuedReady, for: bundle, nonce: nonce, deadline: 13, now: 12) == nil)
+
+        try Data("{".utf8).write(to: slot)
+        #expect(settings.readyProfile(for: bundle, now: 12) == nil)
+
+        let obstructed = try agent.beginProfile(for: bundle, writer: writer, now: 12)
+        #expect(try agent.markReady(obstructed, now: 12))
+        let readyToRemove = try #require(settings.readyProfile(for: bundle, now: 12))
+        var lockSamples = 0
+        func obstructRemove() -> TimeInterval {
+            lockSamples += 1
+            if lockSamples == 2 {
+                do {
+                    try FileManager.default.removeItem(at: slot)
+                    try FileManager.default.createDirectory(at: slot, withIntermediateDirectories: false)
+                } catch {
+                    Issue.record(error)
+                }
+            }
+            return 12
+        }
+        #expect(throws: (any Error).self) {
+            try settings.takeProfile(readyToRemove, for: bundle, nonce: nonce, deadline: 13, now: obstructRemove())
+        }
+    }
+
+    @Test func writerProof() throws {
+        let agent = makeRepository()
+        let settings = ConfigRepository(directory: agent.directory, profileAgentPIDs: { [42] })
+        let bundle = agent.directory.appendingPathComponent("Kinetic.app")
+        let writer = UUID()
+        let nonce = UUID()
+        let click = try agent.beginProfile(for: bundle, writer: writer, now: 1)
+        #expect(try agent.markReady(click, now: 1))
+        let ready = try #require(settings.readyProfile(for: bundle, now: 1))
+        try ConfigRepository.exportData(KineticConfig()).write(to: agent.directory.appendingPathComponent("config.json"))
+        var status = AgentStatus(eventTapActive: true, devices: [
+            DeviceInfo(kind: .mouse, vendorID: 1, productID: 2, name: "A", isApple: false, isBuiltIn: false),
+        ])
+        status.profile = .shared
+        try agent.saveStatus(status)
+        #expect(try settings.takeProfile(ready, for: bundle, nonce: nonce, deadline: 2, now: 1) == nil)
+
+        status.writerPID = 42
+        status.writer = UUID()
+        status.requestID = nonce
+        try agent.saveStatus(status)
+        #expect(try settings.takeProfile(ready, for: bundle, nonce: nonce, deadline: 2, now: 1) == nil)
+
+        status.writer = writer
+        try agent.saveStatus(status)
+        #expect(agent.loadStatus().requestID == nonce)
+        status.fnLocked = true
+        try agent.saveStatus(status)
+        #expect(agent.loadStatus().requestID == nonce)
+        #expect(try settings.takeProfile(ready, for: bundle, nonce: UUID(), deadline: 2, now: 1) == nil)
+        for pids: [Int32] in [[], [43], [42, 43]] {
+            let other = ConfigRepository(directory: agent.directory, profileAgentPIDs: { pids })
+            #expect(try other.takeProfile(ready, for: bundle, nonce: nonce, deadline: 2, now: 1) == nil)
+        }
+
+        status.devices.append(DeviceInfo(kind: .mouse, vendorID: 2, productID: 3, name: "B", isApple: false, isBuiltIn: false))
+        try agent.saveStatus(status)
+        #expect(try settings.takeProfile(ready, for: bundle, nonce: nonce, deadline: 2, now: 1) == nil)
+        status.profile = .multiple
+        try agent.saveStatus(status)
+        try Data("{}".utf8).write(to: agent.directory.appendingPathComponent("config.json"))
+        #expect(throws: (any Error).self) {
+            try settings.takeProfile(ready, for: bundle, nonce: nonce, deadline: 2, now: 1)
+        }
+        try ConfigRepository.exportData(KineticConfig()).write(to: agent.directory.appendingPathComponent("config.json"))
+        let editor = try #require(try settings.takeProfile(nil, for: bundle, nonce: nonce, deadline: 2, now: 1))
+        #expect(editor.1 == status)
+        #expect(try settings.takeProfile(ready, for: bundle, nonce: nonce, deadline: 2, now: 1) != nil)
+    }
+
+    @Test func profileLockFailure() throws {
+        let repository = makeRepository()
+        let bundle = repository.directory.appendingPathComponent("Kinetic.app")
+        let writer = UUID()
+        let lock = repository.directory.appendingPathComponent(".config.lock")
+        try FileManager.default.createDirectory(at: lock, withIntermediateDirectories: false)
+        #expect(throws: (any Error).self) { try repository.beginProfile(for: bundle, writer: writer, now: 1) }
+        #expect(throws: (any Error).self) { try repository.saveStatus(AgentStatus(eventTapActive: true)) }
+        #expect(repository.readyProfile(for: bundle, now: 1) == nil)
+        #expect(repository.loadStatus() == AgentStatus())
+    }
+
+    @Test func failedReadyWriteLeavesNoTemporaryFileOrShortcut() throws {
+        let agent = makeRepository()
+        let bundle = agent.directory.appendingPathComponent("Kinetic.app")
+        let slot = agent.directory.appendingPathComponent(".profile-open.json")
+        let click = try agent.beginProfile(for: bundle, writer: UUID(), now: 1)
+        func obstructRename() -> TimeInterval {
+            do {
+                try FileManager.default.moveItem(at: slot, to: agent.directory.appendingPathComponent("saved-fixture"))
+                try FileManager.default.createDirectory(at: slot, withIntermediateDirectories: false)
+            } catch {
+                Issue.record(error)
+            }
+            return 1
+        }
+        #expect(throws: (any Error).self) { try agent.markReady(click, now: obstructRename()) }
+        #expect(try !FileManager.default.contentsOfDirectory(atPath: agent.directory.path).contains { $0.hasPrefix(".kinetic.") })
+        #expect(agent.readyProfile(for: bundle, now: 1) == nil)
+        #expect(throws: (any Error).self) { try agent.beginProfile(for: bundle, writer: click.writer, now: 1) }
+
+        let statusPath = agent.directory.appendingPathComponent("status.json")
+        try FileManager.default.createDirectory(at: statusPath, withIntermediateDirectories: false)
+        #expect(throws: (any Error).self) { try agent.saveStatus(AgentStatus(eventTapActive: true)) }
+        #expect(agent.loadStatus() == AgentStatus())
     }
 
     @Test func concurrentEditsAreAllKept() async throws {

@@ -19,7 +19,7 @@ struct MouseProfileBanner: View {
                         .foregroundStyle(.secondary)
                 }
                 if profile.key != nil {
-                    Button("Open active profile") { store.send(.openProfile) }
+                    Button("Open active profile") { store.send(.openProfile()) }
                 }
             }
         }

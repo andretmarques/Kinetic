@@ -1,4 +1,9 @@
+import Foundation
+
 public struct AgentStatus: Codable, Equatable, Sendable {
+    public var requestID: UUID?
+    public var writer: UUID?
+    public var writerPID: Int32?
     public var profile: MouseProfileUse? = nil
     public var eventTapActive: Bool
     public var accessibilityGranted: Bool
@@ -22,6 +27,34 @@ public struct AgentStatus: Codable, Equatable, Sendable {
         self.devices = devices
         self.fnLocked = fnLocked
         self.secureInputOn = secureInputOn
+    }
+
+    public func confirmedProfile(config: KineticConfig) -> MouseProfileUse {
+        guard eventTapActive else { return .unavailable }
+        let expected = config.paused ? .paused : config.mouseProfileUse(devices: devices)
+        return profile == expected ? expected : .unavailable
+    }
+}
+
+public struct ProfileOpen: Codable, Equatable, Sendable {
+    public static let lifetime: TimeInterval = 5
+
+    public let id: UUID
+    public let bundle: String
+    public let writer: UUID
+    public let clickedAt: TimeInterval
+    public var ready: Bool
+
+    public init(id: UUID, bundle: String, writer: UUID, clickedAt: TimeInterval, ready: Bool) {
+        self.id = id
+        self.bundle = bundle
+        self.writer = writer
+        self.clickedAt = clickedAt
+        self.ready = ready
+    }
+
+    public func isCurrent(at now: TimeInterval) -> Bool {
+        clickedAt <= now && now < clickedAt + Self.lifetime
     }
 }
 

@@ -43,7 +43,6 @@ struct MouseDevicePicker: View {
 
     private func row(for option: Option) -> some View {
         Button {
-            store.send(.cancelProfile(now: ProcessInfo.processInfo.systemUptime))
             store.send(.selectMouse(option.id))
             isShowingOptions = false
         } label: {

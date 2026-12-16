@@ -14,7 +14,7 @@ final class SettingsEffectHandler {
     private var pollTask: Task<Void, Never>?
     private var learnTask: Task<Void, Never>?
     private var profileTimeout: Task<Void, Never>?
-    private var needsStartupRead = true
+    private var profileProof: (nonce: UUID, writer: UUID)?
 
     private var uptime: TimeInterval { ProcessInfo.processInfo.systemUptime }
 
@@ -27,6 +27,9 @@ final class SettingsEffectHandler {
         switch effect {
         case .requestProfile:
             readProfile(.editor)
+        case let .discardProfile(cutoff):
+            if store.state.pendingProfile == nil { profileTimeout?.cancel() }
+            try? repository.discardProfile(for: Bundle.main.bundleURL, through: cutoff)
         case .startObserving:
             startObserving()
         case .ensureAgentRunning:
@@ -68,33 +71,15 @@ final class SettingsEffectHandler {
     private func startObserving() {
         observe(.configChanged) { [weak self] store, _ in
             guard let self else { return }
-            let config = repository.loadConfig()
-            let changed = config != store.state.config
-            store.send(.configLoaded(config))
-            if changed { refreshProfile(afterChange: true) }
+            store.send(.configLoaded(repository.loadConfig()))
         }
-        observe(.statusChanged) { [weak self] store, _ in
-            guard let self else { return }
-            let status = repository.loadStatus()
-            let changed = status != store.state.status
-            store.send(.statusLoaded(status))
-            if changed { refreshProfile(afterChange: true) }
+        observe(.statusChanged) { [weak self] _, _ in
+            self?.receiveStatus()
         }
         observe(.agentQuitByUser) { [weak self] store, _ in
-            guard let self else { return }
-            store.send(.cancelProfile(now: uptime))
             store.send(.agentQuitByUser)
-            profileTimeout?.cancel()
-        }
-        observe(.profileOpened) { [weak self] _, payload in
-            self?.receiveProfileOpen(payload)
-        }
-        observe(.profileCancelled) { store, payload in
-            guard let generation = AgentChannel.decode(UUID.self, from: payload) else { return }
-            store.send(.profileCancelled(generation))
-        }
-        observe(.profileConfirmed) { [weak self] _, payload in
-            self?.receiveProfileConfirmation(payload)
+            self?.profileTimeout?.cancel()
+            self?.profileProof = nil
         }
         observe(.buttonPressed) { store, payload in
             if let payload, let button = Int(payload) {
@@ -102,7 +87,6 @@ final class SettingsEffectHandler {
             }
         }
 
-        store.send(.statusLoaded(repository.loadStatus()))
         reportAgentState()
         pollTask = Task { [weak self] in
             while !Task.isCancelled {
@@ -125,18 +109,19 @@ final class SettingsEffectHandler {
         let running = agent.isRunning
         store.send(.agentObserved(isRunning: running, registration: agent.registration))
         if running {
-            refreshProfile()
+            discoverProfile()
+            if store.state.pendingProfile == nil { readProfile(.refresh) }
         } else {
             profileTimeout?.cancel()
+            profileProof = nil
         }
     }
 
-    private func refreshProfile(afterChange: Bool = false) {
-        if let pending = store.state.pendingProfile {
-            if afterChange { readProfile(pending.purpose, deadline: pending.deadline) }
-            return
-        }
-        readProfile(.refresh)
+    private func discoverProfile() {
+        let now = uptime
+        guard let request = repository.readyProfile(for: Bundle.main.bundleURL, now: now),
+              request.clickedAt > store.state.profileClickCutoff else { return }
+        readProfile(.menu(request), deadline: min(now + 1, request.clickedAt + ProfileOpen.lifetime))
     }
 
     private func readProfile(_ purpose: ProfilePurpose, deadline: TimeInterval? = nil) {
@@ -146,62 +131,60 @@ final class SettingsEffectHandler {
         let id = UUID()
         store.send(.beginProfile(id, purpose: purpose, deadline: deadline))
         guard store.state.pendingProfile?.id == id else { return }
-        let read = ProfileRead(id: id, generation: purpose.generation, startup: needsStartupRead)
-        needsStartupRead = false
         profileTimeout?.cancel()
         profileTimeout = Task { [weak self] in
             do {
                 try await Task.sleep(for: .seconds(deadline - now))
-                self?.store.send(.expireProfile(id))
+                guard let self, let pending = store.state.pendingProfile, pending.id == id else { return }
+                retireProfile(pending)
+                profileProof = nil
             } catch {}
         }
-        AgentChannel.post(.profileRequested, payload: AgentChannel.encode(read))
+        AgentChannel.post(.statusRequested, payload: id.uuidString)
     }
 
-    private func receiveProfileOpen(_ payload: String?) {
-        let now = uptime
-        guard let request = AgentChannel.decode(ProfileOpen.self, from: payload),
-              request.clickedAt > store.state.profileClickCutoff,
-              request.isValid(for: Bundle.main.bundleURL, now: now),
-              request.isReady(in: repository.directory) else { return }
-        if !store.state.agentRunning {
-            guard agent.isRunning else { return }
-            store.send(.agentObserved(isRunning: true, registration: agent.registration))
-        }
-        readProfile(.menu(generation: request.id, clickedAt: request.clickedAt),
-                    deadline: min(now + 1, request.clickedAt + ProfileOpen.lifetime))
-    }
-
-    private func receiveProfileConfirmation(_ payload: String?) {
-        guard let reply = AgentChannel.decode(ProfileConfirmation.self, from: payload),
-              let pending = store.state.pendingProfile, pending.id == reply.id,
-              uptime < pending.deadline, agent.isRunning else { return }
-        let config = repository.loadConfig()
+    private func receiveStatus() {
+        discoverProfile()
         let status = repository.loadStatus()
-        let configChanged = config != store.state.config
-        let statusChanged = status != store.state.status
-        store.send(.configLoaded(config))
-        store.send(.statusLoaded(status))
-        let matches = AgentChannel.digest(status) == reply.digest
-        if configChanged || (statusChanged && !matches) {
-            readProfile(pending.purpose, deadline: pending.deadline)
-            return
+        let writer = repository.hasLiveProfileWriter(status) ? status.writer : nil
+        if let writer, let pending = store.state.pendingProfile, status.requestID == pending.id {
+            let now = uptime
+            guard now < pending.deadline else {
+                retireProfile(pending)
+                profileProof = nil
+                return
+            }
+            profileProof = (pending.id, writer)
+            if pending.purpose == .refresh {
+                profileTimeout?.cancel()
+                store.send(.configLoaded(repository.loadConfig()))
+                store.send(.confirmProfile(pending.id, status, now: now))
+                return
+            }
+            let request: ProfileOpen?
+            if case let .menu(click) = pending.purpose { request = click } else { request = nil }
+            if !store.state.isOnboardingPresented,
+               request.map({ $0.clickedAt > store.state.profileClickCutoff }) ?? true,
+               let (config, confirmed) = try? repository.takeProfile(request, for: Bundle.main.bundleURL,
+                                                                     nonce: pending.id, deadline: pending.deadline, now: uptime) {
+                profileTimeout?.cancel()
+                store.send(.configLoaded(config))
+                store.send(.confirmProfile(pending.id, confirmed, now: now))
+                return
+            }
+            retireProfile(pending)
         }
-        guard matches else {
-            store.send(.expireProfile(reply.id))
-            return
-        }
-        let now = uptime
-        guard store.state.pendingProfile == pending, now < pending.deadline else { return }
-        if let generation = pending.purpose.generation,
-           store.state.confirmedProfile(from: status).key != nil,
-           !store.state.isOnboardingPresented,
-           !ProfileOpen.consume(generation, in: repository.directory) {
-            store.send(.profileCancelled(generation))
-            return
-        }
+        if writer == nil || writer != profileProof?.writer { profileProof = nil }
+        store.send(.configLoaded(repository.loadConfig()))
+        store.send(.statusLoaded(status, live: profileProof != nil && status.requestID == profileProof?.nonce))
+    }
+
+    private func retireProfile(_ pending: PendingProfile) {
         profileTimeout?.cancel()
-        store.send(.confirmProfile(reply.id, status, now: now))
+        store.send(.expireProfile(pending.id))
+        if case let .menu(request) = pending.purpose {
+            try? repository.revokeProfile(writer: request.writer, id: request.id)
+        }
     }
 
     private func persist(_ edit: ConfigEdit) {
@@ -209,7 +192,6 @@ final class SettingsEffectHandler {
             let config = try repository.update(edit)
             AgentChannel.post(.configChanged)
             store.send(.configLoaded(config))
-            refreshProfile(afterChange: true)
         } catch {
             store.send(.failed("Kinetic couldn't save your settings: \(error.localizedDescription)"))
         }

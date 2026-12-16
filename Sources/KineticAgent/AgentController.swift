@@ -24,7 +24,8 @@ final class AgentController {
 
     private var observers: [NSObjectProtocol] = []
     private var statusTimer: Timer?
-    private var profileOpen: ProfileOpen?
+    private let profileWriter = UUID()
+    private var answeredProfile: UUID?
     private var terminationSource: DispatchSourceSignal?
 
     init() {
@@ -78,7 +79,7 @@ final class AgentController {
     }
 
     private func quit() {
-        revokeProfileOpen()
+        _ = revokeProfileOpen()
         pointer.restore()
         keyMapper.restore()
         exit(EXIT_SUCCESS)
@@ -127,8 +128,8 @@ final class AgentController {
 
     /// AppKit can't be unloaded, and the icon setting decides whether it gets loaded at all,
     /// so changing it starts this same process over.
-    private func relaunch() -> Never {
-        revokeProfileOpen()
+    private func relaunch() {
+        guard revokeProfileOpen() else { return }
         if let path = Bundle.main.executablePath {
             var arguments: [UnsafeMutablePointer<CChar>?] = [strdup(path), nil]
             execv(path, &arguments)
@@ -149,8 +150,7 @@ final class AgentController {
                 }
             }
         case let .publish(status):
-            try? repository.saveStatus(status)
-            AgentChannel.post(.statusChanged)
+            publish(status)
         case let .persist(edit):
             persist(edit)
         case .finishMenu:
@@ -186,12 +186,15 @@ final class AgentController {
         observe(.reapplyRequested) { controller, _ in
             controller.store.send(.reapplyRequested)
         }
-        observe(.statusRequested) { controller, _ in
+        observe(.statusRequested) { controller, payload in
+            guard let payload else {
+                controller.observeStatus()
+                return
+            }
+            guard let nonce = UUID(uuidString: payload) else { return }
+            controller.store.send(.configLoaded(controller.repository.loadConfig()))
             controller.observeStatus()
-        }
-        observe(.profileRequested) { controller, payload in
-            guard let read = AgentChannel.decode(ProfileRead.self, from: payload) else { return }
-            controller.confirmProfile(read)
+            controller.publish(controller.store.state.status, answering: nonce)
         }
         observe(.permissionRequested) { controller, payload in
             if let payload, let permission = Permission(rawValue: payload) {
@@ -250,20 +253,14 @@ final class AgentController {
         }
     }
 
-    private func confirmProfile(_ read: ProfileRead) {
-        let ready = profileOpen.flatMap { request in
-            request.isValid(for: enclosingApp, now: ProcessInfo.processInfo.systemUptime)
-                && request.isReady(in: repository.directory) ? request : nil
-        }
-        if let generation = read.generation, generation != ready?.id { return }
-        store.send(.configLoaded(repository.loadConfig()))
-        observeStatus()
-        if let digest = AgentChannel.digest(store.state.status) {
-            AgentChannel.post(.profileConfirmed, payload: AgentChannel.encode(ProfileConfirmation(id: read.id, digest: digest)))
-        }
-        if read.startup, let ready {
-            AgentChannel.post(.profileOpened, payload: AgentChannel.encode(ready))
-        }
+    private func publish(_ status: AgentStatus, answering nonce: UUID? = nil) {
+        var stamped = status
+        stamped.writer = profileWriter
+        stamped.writerPID = getpid()
+        stamped.requestID = nonce ?? answeredProfile
+        guard (try? repository.saveStatus(stamped)) != nil else { return }
+        answeredProfile = stamped.requestID
+        AgentChannel.post(.statusChanged)
     }
 
     private var enclosingApp: URL {
@@ -274,33 +271,43 @@ final class AgentController {
             .deletingLastPathComponent()
     }
 
-    private func revokeProfileOpen() {
-        guard let request = profileOpen else { return }
-        profileOpen = nil
-        request.revoke(in: repository.directory)
-        AgentChannel.post(.profileCancelled, payload: AgentChannel.encode(request.id))
+    private func revokeProfileOpen() -> Bool {
+        do {
+            try repository.revokeProfile(writer: profileWriter)
+            return true
+        } catch {
+            SystemBeep.play()
+            return false
+        }
     }
 
     private func openSettingsApp(showProfile: Bool = false) {
-        revokeProfileOpen()
         let bundle = enclosingApp
         guard showProfile else {
-            SystemOpener.open(path: bundle.path)
+            if revokeProfileOpen() { SystemOpener.open(path: bundle.path) }
             return
         }
-        let request = ProfileOpen(bundle: bundle, clickedAt: ProcessInfo.processInfo.systemUptime)
-        profileOpen = request
-        SystemOpener.open(path: bundle.path) { [weak self] in
-            guard let self, request.markReady(
-                in: repository.directory,
-                current: profileOpen?.id,
-                now: ProcessInfo.processInfo.systemUptime
-            ) else { return }
-            AgentChannel.post(.profileOpened, payload: AgentChannel.encode(request))
+        let request: ProfileOpen
+        do {
+            request = try repository.beginProfile(for: bundle, writer: profileWriter, now: ProcessInfo.processInfo.systemUptime)
+        } catch {
+            SystemBeep.play()
+            return
         }
+        SystemOpener.open(path: bundle.path) { [weak self] in
+            guard let self else { return }
+            do {
+                if try repository.markReady(request, now: ProcessInfo.processInfo.systemUptime) {
+                    AgentChannel.post(.statusChanged)
+                }
+            } catch {
+                SystemBeep.play()
+            }
+        }
+        let expiry = request.clickedAt + ProfileOpen.lifetime
         Task { [weak self] in
-            try? await Task.sleep(for: .seconds(ProfileOpen.lifetime))
-            if self?.profileOpen?.id == request.id { self?.revokeProfileOpen() }
+            try? await Task.sleep(for: .seconds(max(0, expiry - ProcessInfo.processInfo.systemUptime)))
+            try? self?.repository.revokeProfile(writer: request.writer, id: request.id)
         }
     }
 }
