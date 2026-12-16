@@ -12,20 +12,30 @@ A macOS 26 app that makes a PC mouse and keyboard feel native on the Mac ([READM
 | `KineticAgent` | The background login item that applies the settings (executable) | [Sources/KineticAgent](Sources/KineticAgent) |
 | `KineticMenuBar` | The menu bar icon and panel, a dynamic library the agent loads | [Sources/KineticMenuBar](Sources/KineticMenuBar) |
 | Tests | `KineticDomainTests`, `KineticInfrastructureTests` | [Tests](Tests) |
-| `Scripts/` | `release.sh` publishes a version; `make-icon.swift` renders the app icon | [Scripts](Scripts) |
+| `Scripts/` | Release scripts and fixtures, plus the app icon renderer | [Scripts](Scripts) |
 | `Packaging/` | The Info.plists, the agent's launch plist and the icon that `build.sh` copies into the app | [Packaging](Packaging) |
 | `Branding/` | Icon sources (SVG layers), the 1024 px icon, the menu bar glyph and the README animation | [Branding](Branding) |
 | `ReleaseNotes/` | One file per release, named after its version (the tag without a leading `v`) | [ReleaseNotes](ReleaseNotes) |
-| CI | Tests and builds every push to `main`; a release tag also publishes the DMG | [.github/workflows/build.yml](.github/workflows/build.yml) |
+| CI | Verifies pull requests into `dev` and pushes to `dev` | [.github/workflows/build.yml](.github/workflows/build.yml) |
 
 ## Commands
 
 - Test: `swift test`. On a Mac with Command Line Tools and no Xcode, the macro plugins are not found, so run `SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.sdk swift test -Xswiftc -plugin-path -Xswiftc /Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/testing`.
 - Build the app: `./build.sh` (debug, this Mac's architecture) or `./build.sh release` (universal). Output is `build/Kinetic.app` ([build.sh](build.sh)). Open it only when the user asks: it has the installed app's bundle id, so it replaces the running agent and uses the user's live settings.
-- Release, only when the user asks: `Scripts/release.sh <version>` pushes `main` and a tag, and CI then publishes a public DMG. Read the header of [Scripts/release.sh](Scripts/release.sh) first: the notes file it needs must already be on `main`.
+
+## Release
+
+Feature and release PRs target `dev`. The [Verify workflow](.github/workflows/build.yml) runs the release fixtures, Swift tests and universal build. Merge a PR once Verify passes for its reviewed head. `main` tracks the commit shipped in the published release.
+
+1. In a release PR, set `CFBundleShortVersionString` in [both bundle plists](Packaging) to the release version. Give both bundles the same `CFBundleVersion`, greater than the builds on `main`. Add `ReleaseNotes/<version>.md` with a first line of `# Codename` followed by the release notes.
+2. After the PR merges, sync a clean `dev` checkout with `origin/dev` and run `Scripts/release.sh <version>`. The [draft workflow](.github/workflows/release.yml) signs and notarizes the DMG from that commit. Follow it with `gh run list --workflow release.yml --branch dev`.
+3. Inspect the draft on [GitHub Releases](https://github.com/andretmarques/Kinetic/releases). Check the notes and the attached `Kinetic.dmg`. Run `Scripts/release.sh --publish <tag>` with an authenticated maintainer account. Use the tag shown by the draft workflow, for example `alpha-2.0` or `v1.2.3`. The command checks the artifact and blocks an older draft if a newer managed release is already public.
+4. Follow the [promotion workflow](.github/workflows/promote-release.yml) with `gh run list --workflow promote-release.yml`. Publication makes the download public first. Promotion then advances `main` to the tagged commit. If promotion fails, run `gh workflow run promote-release.yml --ref dev -f tag=<tag>` with the exact published tag. A retry succeeds without another push if `main` already points to that commit.
+
+Retry an interrupted draft with `gh run rerun <draft-run-id>`. GitHub keeps its original `dev` commit even if the branch has advanced. A complete matching draft skips signing. If the candidate has left `dev` or `main` has advanced past it, the rerun stops. If an upload left an incomplete draft, confirm the release is still unpublished, fix the draft, and retry the original run for the same tag.
 
 ## Status
 
-The latest release is the newest git tag (`git tag --sort=-creatordate | head -1`). What it shipped is in `ReleaseNotes/<version>.md` (the tag without a leading `v`).
+See [published releases](https://github.com/andretmarques/Kinetic/releases) for shipped versions and their notes.
 
 Next: none.
