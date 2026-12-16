@@ -13,7 +13,6 @@ final class AgentController {
 
     private let repository = ConfigRepository()
     private let store: Store<AgentReducer>
-    private let actions = ActionRunner()
     private let tap: EventTap
     private let deviceMonitor = DeviceMonitor()
     private let pointer: PointerApplier
@@ -31,10 +30,14 @@ final class AgentController {
 
     init() {
         let config = repository.loadConfig()
-        store = Store(initialState: AgentState(config: config))
+        let store = Store<AgentReducer>(initialState: AgentState(config: config))
+        self.store = store
         launchShowsMenuBarIcon = config.showMenuBarIcon
         menuBar = launchShowsMenuBarIcon ? MenuBarModule() : nil
-        tap = EventTap(actions: actions)
+        let actions = ActionRunner()
+        tap = EventTap { action, location in
+            actions.runBinding(action, at: location, report: { store.send(.actionFailureChanged($0)) })
+        }
         pointer = PointerApplier(directory: repository.directory)
         keyMapper = KeyMapper(directory: repository.directory)
     }
@@ -306,7 +309,7 @@ final class AgentController {
             SystemBeep.play()
             return
         }
-        SystemOpener.open(path: bundle.path) { [weak self] in
+        SystemOpener.open(path: bundle.path, onSuccess: { [weak self] in
             guard let self else { return }
             do {
                 if try repository.markReady(request, now: ProcessInfo.processInfo.systemUptime) {
@@ -315,7 +318,7 @@ final class AgentController {
             } catch {
                 SystemBeep.play()
             }
-        }
+        })
         let expiry = request.clickedAt + ProfileOpen.lifetime
         Task { [weak self] in
             try? await Task.sleep(for: .seconds(max(0, expiry - ProcessInfo.processInfo.systemUptime)))

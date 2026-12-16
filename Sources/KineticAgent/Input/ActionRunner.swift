@@ -3,126 +3,246 @@ import Foundation
 import KineticDomain
 import KineticInfrastructure
 
-/// Turns a `KineticAction` into something macOS does. Always runs on the main thread.
-/// An action that has nothing to trigger beeps instead of failing invisibly.
-final class ActionRunner: @unchecked Sendable {
+/// Dispatches routed actions and reports each invocation's result on the main actor.
+@MainActor
+final class ActionRunner {
+    typealias Completion = @MainActor @Sendable (ActionOutcome) -> Void
+    typealias Open = @MainActor (String, @escaping SystemOpener.Completion) -> Void
+
     private enum MediaKey: Int32 {
         case soundUp = 0, soundDown = 1, brightnessUp = 2, brightnessDown = 3, mute = 7
         case play = 16, next = 17, previous = 18
     }
 
     private static let arrowModifiers = KeyCombo.control | KeyCombo.fn
+    private static let launcherPaths = ["/System/Applications/Apps.app", "/System/Applications/Launchpad.app"]
 
-    private let hotkeys = SymbolicHotkeys()
-    private let shortcuts = ShortcutRunner()
+    private let hotkeys: SymbolicHotkeys
+    private let poster: EventPoster
+    private let shortcuts: ShortcutRunner
+    private let beep: () -> Void
+    private let cursor: () -> CGPoint?
+    private let pressClock: @MainActor () -> Bool
+    private let fileExists: (String) -> Bool
+    private let openBundle: Open
+    private let openPath: Open
 
-    func run(_ action: KineticAction, at location: CGPoint?) {
-        if !perform(action, at: location) {
-            SystemBeep.play()
+    private var nextTicket: UInt64 = 0
+    private var latest: [KineticAction: UInt64] = [:]
+    private var lastPublication: UInt64 = 0
+    private var failedAction: KineticAction?
+
+    init(
+        hotkeys: SymbolicHotkeys = SymbolicHotkeys(),
+        poster: EventPoster = EventPoster(),
+        shortcuts: ShortcutRunner = ShortcutRunner(),
+        beep: @escaping () -> Void = { SystemBeep.play() },
+        cursor: @escaping () -> CGPoint? = { CGEvent(source: nil)?.location },
+        pressClock: @escaping @MainActor () -> Bool = { ActionRunner.pressMenuBarClock() },
+        fileExists: @escaping (String) -> Bool = { FileManager.default.fileExists(atPath: $0) },
+        openBundle: @escaping Open = { SystemOpener.open(bundleIdentifier: $0, completion: $1) },
+        openPath: @escaping Open = { SystemOpener.open(path: $0, completion: $1) }
+    ) {
+        self.hotkeys = hotkeys
+        self.poster = poster
+        self.shortcuts = shortcuts
+        self.beep = beep
+        self.cursor = cursor
+        self.pressClock = pressClock
+        self.fileExists = fileExists
+        self.openBundle = openBundle
+        self.openPath = openPath
+    }
+
+    func runBinding(
+        _ action: KineticAction,
+        at location: CGPoint?,
+        report: @escaping @MainActor (ActionFailure?) -> Void,
+        completion: @escaping Completion = { _ in }
+    ) {
+        nextTicket += 1
+        let ticket = nextTicket
+        latest[action] = ticket
+        run(action, at: location) { [self] outcome in
+            defer { completion(outcome) }
+            guard latest[action] == ticket else { return }
+            latest.removeValue(forKey: action)
+            guard ticket > lastPublication else { return }
+            switch outcome {
+            case let .failed(failure):
+                failedAction = action
+                lastPublication = ticket
+                report(failure)
+            case .sent where failedAction == action:
+                failedAction = nil
+                lastPublication = ticket
+                report(nil)
+            case .sent, .ignored:
+                break
+            }
         }
     }
 
-    private func perform(_ action: KineticAction, at location: CGPoint?) -> Bool {
+    func run(_ action: KineticAction, at location: CGPoint?, completion: @escaping Completion) {
+        let finish: Completion = { [self] outcome in
+            if case .failed = outcome { beep() }
+            completion(outcome)
+        }
+        let opened: SystemOpener.Completion = { finish($0 ? .sent : .failed(.openFailed)) }
+
+        func send(_ events: [CGEvent]?) {
+            guard let events else {
+                finish(.failed(.inputUnavailable))
+                return
+            }
+            poster.post(events)
+            finish(.sent)
+        }
+
+        func press(_ combo: KeyCombo) {
+            send(poster.press(combo))
+        }
+
+        func symbolic(_ hotkey: SymbolicHotkeys.Hotkey, fallback: KeyCombo? = nil) {
+            let binding = hotkeys.binding(for: hotkey)
+            switch binding {
+            case let .combo(combo):
+                press(combo)
+                return
+            case let .doubleTap(keyCode, mask):
+                guard let events = poster.doubleTap(keyCode: keyCode, mask: mask) else {
+                    finish(.failed(.inputUnavailable))
+                    return
+                }
+                poster.post(Array(events.prefix(2)))
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [self] in
+                    poster.post(Array(events.suffix(2)))
+                    finish(.sent)
+                }
+                return
+            case nil:
+                if let fallback {
+                    press(fallback)
+                    return
+                }
+            case .disabled:
+                break
+            }
+
+            // Clock and launcher fallbacks are independent of the shortcut's enabled flag.
+            if action == .notificationCenter, pressClock() {
+                finish(.sent)
+            } else if action == .launchpad, let path = Self.launcherPaths.first(where: fileExists) {
+                openPath(path, opened)
+            } else if case let .desktop(number) = action {
+                finish(.failed(binding == .disabled ? .desktopDisabled(number) : .desktopUnavailable(number)))
+            } else {
+                finish(.failed(binding == .disabled ? .shortcutDisabled(action.title) : .shortcutUnavailable(action.title)))
+            }
+        }
+
         switch action {
         case .desktopPrevious:
-            return hotkeys.fire(.moveLeftASpace, fallback: arrow(KeyCodes.leftArrow))
+            symbolic(.moveLeftASpace, fallback: arrow(KeyCodes.leftArrow))
         case .desktopNext:
-            return hotkeys.fire(.moveRightASpace, fallback: arrow(KeyCodes.rightArrow))
+            symbolic(.moveRightASpace, fallback: arrow(KeyCodes.rightArrow))
         case let .desktop(number):
             // System Settings only has "Switch to Desktop" 1 to 16; other numbers would hit other shortcuts' ids.
-            guard (1...16).contains(number) else { return false }
-            return hotkeys.fire(.switchToDesktop(number), fallback: nil)
+            guard (1...16).contains(number) else {
+                finish(.failed(.invalidDesktop))
+                return
+            }
+            symbolic(.switchToDesktop(number))
         case .missionControl:
-            return hotkeys.fire(.missionControl, fallback: arrow(KeyCodes.upArrow))
+            symbolic(.missionControl, fallback: arrow(KeyCodes.upArrow))
         case .appExpose:
-            return hotkeys.fire(.applicationWindows, fallback: arrow(KeyCodes.downArrow))
+            symbolic(.applicationWindows, fallback: arrow(KeyCodes.downArrow))
         case .showDesktop:
-            return hotkeys.fire(.showDesktop, fallback: KeyCombo(keyCode: KeyCodes.f11, modifiers: 0))
+            symbolic(.showDesktop, fallback: KeyCombo(keyCode: KeyCodes.f11, modifiers: 0))
         case .notificationCenter:
-            return hotkeys.fire(.notificationCenter, fallback: nil) || Self.pressMenuBarClock()
+            symbolic(.notificationCenter)
         case .spotlight:
-            return hotkeys.fire(.spotlight, fallback: KeyCombo(keyCode: KeyCodes.space, modifiers: KeyCombo.command))
+            symbolic(.spotlight, fallback: KeyCombo(keyCode: KeyCodes.space, modifiers: KeyCombo.command))
         case .launchpad:
-            return hotkeys.fire(.launchpad, fallback: nil) || Self.openAppsLauncher()
+            symbolic(.launchpad)
         case .dictation:
-            return hotkeys.fire(.dictation, fallback: nil)
+            symbolic(.dictation)
         case .lockScreen:
-            EventPoster.press(KeyCombo(keyCode: KeyCodes.q, modifiers: KeyCombo.control | KeyCombo.command))
+            press(KeyCombo(keyCode: KeyCodes.q, modifiers: KeyCombo.control | KeyCombo.command))
         case .screenshotArea:
-            EventPoster.press(KeyCombo(keyCode: KeyCodes.digit4, modifiers: KeyCombo.shift | KeyCombo.command))
+            press(KeyCombo(keyCode: KeyCodes.digit4, modifiers: KeyCombo.shift | KeyCombo.command))
         case .screenshotOptions:
-            EventPoster.press(KeyCombo(keyCode: KeyCodes.digit5, modifiers: KeyCombo.shift | KeyCombo.command))
+            press(KeyCombo(keyCode: KeyCodes.digit5, modifiers: KeyCombo.shift | KeyCombo.command))
         case .back:
-            EventPoster.press(KeyCombo(keyCode: KeyCodes.leftBracket, modifiers: KeyCombo.command))
+            press(KeyCombo(keyCode: KeyCodes.leftBracket, modifiers: KeyCombo.command))
         case .forward:
-            EventPoster.press(KeyCombo(keyCode: KeyCodes.rightBracket, modifiers: KeyCombo.command))
+            press(KeyCombo(keyCode: KeyCodes.rightBracket, modifiers: KeyCombo.command))
         case .nextTab:
-            EventPoster.press(KeyCombo(keyCode: KeyCodes.tab, modifiers: KeyCombo.control))
+            press(KeyCombo(keyCode: KeyCodes.tab, modifiers: KeyCombo.control))
         case .previousTab:
-            EventPoster.press(KeyCombo(keyCode: KeyCodes.tab, modifiers: KeyCombo.control | KeyCombo.shift))
+            press(KeyCombo(keyCode: KeyCodes.tab, modifiers: KeyCombo.control | KeyCombo.shift))
         case .closeWindow:
-            EventPoster.press(KeyCombo(keyCode: KeyCodes.w, modifiers: KeyCombo.command))
+            press(KeyCombo(keyCode: KeyCodes.w, modifiers: KeyCombo.command))
         case .quitApp:
-            EventPoster.press(KeyCombo(keyCode: KeyCodes.q, modifiers: KeyCombo.command))
+            press(KeyCombo(keyCode: KeyCodes.q, modifiers: KeyCombo.command))
         case .doubleClick:
-            EventPoster.doubleClick(at: location ?? Self.currentMouseLocation())
+            send((location ?? cursor()).flatMap { poster.doubleClick(at: $0) })
         case .playPause:
-            post(.play)
+            send(mediaPair(.play))
         case .nextTrack:
-            post(.next)
+            send(mediaPair(.next))
         case .previousTrack:
-            post(.previous)
+            send(mediaPair(.previous))
         case .volumeUp:
-            post(.soundUp)
+            send(mediaPair(.soundUp))
         case .volumeDown:
-            post(.soundDown)
+            send(mediaPair(.soundDown))
         case .mute:
-            post(.mute)
+            send(mediaPair(.mute))
         case .brightnessUp:
-            post(.brightnessUp)
+            send(mediaPair(.brightnessUp))
         case .brightnessDown:
-            post(.brightnessDown)
+            send(mediaPair(.brightnessDown))
         case let .keyCombo(combo):
-            EventPoster.press(combo)
+            press(combo)
         case let .openApp(bundleID, _):
-            SystemOpener.open(bundleIdentifier: bundleID)
+            openBundle(bundleID, opened)
         case let .runShortcut(name):
-            shortcuts.run(name)
+            shortcuts.run(name, completion: finish)
         case .middleClick, .rightClick:
             // Mouse buttons are remapped by the event tap; only a key can get here, and it can't hold a click.
-            return false
+            finish(.failed(.unsupportedClick))
         case .none, .passThrough:
-            break
+            finish(.ignored)
         }
-        return true
     }
 
     private func arrow(_ keyCode: UInt16) -> KeyCombo {
         KeyCombo(keyCode: keyCode, modifiers: Self.arrowModifiers)
     }
 
-    private func post(_ key: MediaKey) {
-        postMediaEvent(key, isDown: true)
-        postMediaEvent(key, isDown: false)
+    private func mediaPair(_ key: MediaKey) -> [CGEvent]? {
+        guard let down = mediaEvent(key, isDown: true), let up = mediaEvent(key, isDown: false) else { return nil }
+        return [down, up]
     }
 
-    private func postMediaEvent(_ key: MediaKey, isDown: Bool) {
+    private func mediaEvent(_ key: MediaKey, isDown: Bool) -> CGEvent? {
         let state: Int32 = isDown ? 0x0A00 : 0x0B00
         guard
-            let event = CGEvent(source: nil),
+            let event = poster.makeEvent({ CGEvent(source: nil) }),
             let type = SystemEvent.type,
             let subtypeField = SystemEvent.subtypeField,
             let data1Field = SystemEvent.data1Field,
             let data2Field = SystemEvent.data2Field
         else {
-            return
+            return nil
         }
         event.type = type
         event.flags = CGEventFlags(rawValue: UInt64(state))
         event.setIntegerValueField(subtypeField, value: SystemEvent.mediaKeySubtype)
         event.setIntegerValueField(data1Field, value: Int64((key.rawValue << 16) | state))
         event.setIntegerValueField(data2Field, value: -1)
-        EventPoster.post(event)
+        return event
     }
 
     /// macOS has no default Notification Center shortcut. Clicking the menu bar clock is what opens it.
@@ -145,18 +265,5 @@ final class ActionRunner: @unchecked Sendable {
         var value: CFTypeRef?
         let result = AXUIElementCopyAttributeValue(element, name as CFString, &value)
         return result == .success ? value : nil
-    }
-
-    private static func openAppsLauncher() -> Bool {
-        let launchers = ["/System/Applications/Apps.app", "/System/Applications/Launchpad.app"]
-        guard let path = launchers.first(where: FileManager.default.fileExists(atPath:)) else {
-            return false
-        }
-        SystemOpener.open(path: path)
-        return true
-    }
-
-    private static func currentMouseLocation() -> CGPoint {
-        CGEvent(source: nil)?.location ?? .zero
     }
 }

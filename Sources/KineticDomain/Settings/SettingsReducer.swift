@@ -131,6 +131,11 @@ public struct SettingsState: Equatable, Sendable {
         return nil
     }
 
+    public var actionGuidance: String? {
+        guard liveProfile != .unavailable, agentRunning, banner == nil, !config.paused else { return nil }
+        return status.actionFailure?.guidance
+    }
+
     public var health: AgentHealth {
         if !agentRunning { return .notRunning }
         if config.paused { return .paused }

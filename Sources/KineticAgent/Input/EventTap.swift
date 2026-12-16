@@ -21,14 +21,14 @@ final class EventTap: @unchecked Sendable {
         CGEventType.scrollWheel, .otherMouseDown, .otherMouseUp, .otherMouseDragged, .keyDown, .keyUp, .flagsChanged,
     ].reduce(0) { $0 | (1 << $1.rawValue) } | (1 << 14) // NX_SYSDEFINED, where media keys arrive
 
-    private let actions: ActionRunner
+    private let run: @MainActor @Sendable (KineticAction, CGPoint?) -> Void
     private let shared = OSAllocatedUnfairLock(initialState: Shared())
     private var router = InputRouter()
 
     var onStateChange: (@Sendable () -> Void)?
 
-    init(actions: ActionRunner) {
-        self.actions = actions
+    init(run: @escaping @MainActor @Sendable (KineticAction, CGPoint?) -> Void) {
+        self.run = run
     }
 
     var isActive: Bool {
@@ -289,11 +289,11 @@ final class EventTap: @unchecked Sendable {
 
     private func perform(_ command: InputCommand?, location: CGPoint?) {
         guard let command else { return }
-        let actions = actions
+        let run = run
         DispatchQueue.main.async {
             switch command {
             case let .run(action):
-                actions.run(action, at: location)
+                run(action, location)
             case let .reportButton(button):
                 AgentChannel.post(.buttonPressed, payload: String(button))
             }

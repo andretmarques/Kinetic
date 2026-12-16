@@ -1,8 +1,11 @@
+import CoreFoundation
+import Foundation
+
 /// One entry of System Settings' keyboard shortcuts, read from the `com.apple.symbolichotkeys` plist.
 public enum SymbolicHotkeyBinding: Equatable, Sendable {
     case combo(KeyCombo)
     case doubleTap(keyCode: UInt16, mask: UInt64)
-    /// Turned off in System Settings: suppresses only the default key combo. Callers that use `fire(...) || fallback` still run their fallback.
+    /// Turned off in System Settings. Suppresses the default key combo.
     case disabled
 
     private static let modifierMask = KeyCombo.shift | KeyCombo.control | KeyCombo.option | KeyCombo.command | KeyCombo.fn
@@ -11,7 +14,7 @@ public enum SymbolicHotkeyBinding: Equatable, Sendable {
     public init?(plistEntry: Any) {
         guard
             let entry = plistEntry as? [String: Any],
-            let isEnabled = (entry["enabled"] as? Bool) ?? (entry["enabled"] as? Int).map({ $0 == 1 })
+            let isEnabled = Self.enabled(entry["enabled"])
         else {
             return nil
         }
@@ -21,14 +24,17 @@ public enum SymbolicHotkeyBinding: Equatable, Sendable {
         }
         guard
             let value = entry["value"] as? [String: Any],
-            let parameters = value["parameters"] as? [Int]
+            let rawParameters = value["parameters"] as? [Any]
         else {
             return nil
         }
 
-        if value["type"] as? String == "modifier",
-           let mask = parameters.first,
-           let keyCode = Self.modifierKeyCode(mask: mask) {
+        let parameters = rawParameters.compactMap(Self.integer)
+        guard parameters.count == rawParameters.count else { return nil }
+
+        if value["type"] as? String == "modifier" {
+            guard let mask = parameters.first, mask >= 0,
+                  let keyCode = Self.modifierKeyCode(mask: mask) else { return nil }
             self = .doubleTap(keyCode: keyCode, mask: UInt64(mask))
             return
         }
@@ -36,6 +42,22 @@ public enum SymbolicHotkeyBinding: Equatable, Sendable {
             return nil
         }
         self = .combo(KeyCombo(keyCode: UInt16(parameters[1]), modifiers: UInt64(parameters[2]) & Self.modifierMask))
+    }
+
+    private static func enabled(_ value: Any?) -> Bool? {
+        guard let number = value as? NSNumber else { return nil }
+        if CFGetTypeID(number) == CFBooleanGetTypeID() { return number.boolValue }
+        switch integer(number) {
+        case 0: return false
+        case 1: return true
+        default: return nil
+        }
+    }
+
+    private static func integer(_ value: Any) -> Int? {
+        guard let number = value as? NSNumber, CFGetTypeID(number) == CFNumberGetTypeID(),
+              !CFNumberIsFloatType(unsafeBitCast(number, to: CFNumber.self)) else { return nil }
+        return Int(number.stringValue)
     }
 
     private static func modifierKeyCode(mask: Int) -> UInt16? {

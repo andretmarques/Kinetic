@@ -1,34 +1,47 @@
 import Foundation
 
-/// Opens apps through `/usr/bin/open`, which needs no AppKit. Failing beeps, like any other action.
+/// Opens apps through `/usr/bin/open`, which needs no AppKit.
 enum SystemOpener {
-    static func open(bundleIdentifier: String) {
-        run(["-b", bundleIdentifier])
+    typealias Completion = @MainActor @Sendable (Bool) -> Void
+    private static let toolURL = URL(fileURLWithPath: "/usr/bin/open")
+
+    static func open(bundleIdentifier: String, executable: URL = Self.toolURL, completion: @escaping Completion) {
+        run(["-b", bundleIdentifier], executable: executable, completion: completion)
     }
 
-    static func open(path: String, onSuccess: (@MainActor @Sendable () -> Void)? = nil) {
-        run([path], onSuccess: onSuccess)
+    static func open(path: String, executable: URL = Self.toolURL, completion: @escaping Completion) {
+        run([path], executable: executable, completion: completion)
     }
 
-    private static func run(_ arguments: [String], onSuccess: (@MainActor @Sendable () -> Void)? = nil) {
+    static func open(
+        path: String,
+        executable: URL = Self.toolURL,
+        beep: @escaping @MainActor @Sendable () -> Void = { SystemBeep.play() },
+        onSuccess: (@MainActor @Sendable () -> Void)? = nil
+    ) {
+        run([path], executable: executable) { opened in
+            if opened {
+                onSuccess?()
+            } else {
+                beep()
+            }
+        }
+    }
+
+    private static func run(_ arguments: [String], executable: URL, completion: @escaping Completion) {
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        process.executableURL = executable
         process.arguments = arguments
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
         process.terminationHandler = { finished in
-            if finished.terminationReason == .exit && finished.terminationStatus == 0 {
-                if let onSuccess { DispatchQueue.main.async { onSuccess() } }
-            } else {
-                DispatchQueue.main.async {
-                    SystemBeep.play()
-                }
-            }
+            let opened = finished.terminationReason == .exit && finished.terminationStatus == 0
+            DispatchQueue.main.async { completion(opened) }
         }
         do {
             try process.run()
         } catch {
-            SystemBeep.play()
+            DispatchQueue.main.async { completion(false) }
         }
     }
 }

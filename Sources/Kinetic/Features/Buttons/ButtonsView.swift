@@ -32,10 +32,10 @@ struct ButtonsView: View {
                     .foregroundStyle(.secondary)
             }
 
-            if usesDesktopNumberAction {
+            if usesDesktopNumberAction, store.state.actionGuidance == nil {
                 Section {
                     Label(
-                        "“Switch to Desktop 1–9” shortcuts are off by default in macOS. Turn them on in System Settings → Keyboard → Keyboard Shortcuts → Mission Control.",
+                        "Check the “Switch to Desktop” shortcuts in \(ActionFailure.missionControlPath).",
                         systemImage: "info.circle"
                     )
                     .font(.callout)
