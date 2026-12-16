@@ -49,7 +49,8 @@ struct ButtonsView: View {
                     .foregroundStyle(.secondary)
                 if state.isIdentifyingButtons, state.buttonTest?.phase.isSettled != false,
                    !state.buttonRows.contains(where: state.canTestButton) {
-                    Text("Testing requires a saved assignment and a connection to Kinetic Agent.")
+                    Text(state.config.paused ? "Resume Kinetic to test a binding."
+                         : "Testing requires a saved assignment and a connection to Kinetic Agent.")
                         .foregroundStyle(.secondary)
                 }
             }

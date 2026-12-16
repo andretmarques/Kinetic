@@ -78,7 +78,7 @@ public struct SettingsState: Equatable, Sendable {
     private var hasPendingButtonTest: Bool { buttonTest?.phase.isSettled == false }
 
     public var isIdentifyingButtons: Bool {
-        buttonsVisible && section == .buttons && banner == nil && !config.paused && !isOnboardingPresented
+        buttonsVisible && section == .buttons && isListening && !isOnboardingPresented
             && !(hasPendingButtonTest && buttonTestAction?.category == .mouse && buttonTest?.phase != .requested
                  && buttonTest?.phase != .ready)
     }

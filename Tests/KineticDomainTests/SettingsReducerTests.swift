@@ -77,6 +77,7 @@ import Testing
         #expect(state.canTestButton(3))
         _ = SettingsReducer.reduce(&state, .edit(.setPaused(true)))
         #expect(!state.canTestButton(3))
+        #expect(state.isIdentifyingButtons)
         _ = SettingsReducer.reduce(&state, .edit(.setPaused(false)))
         let id = UUID()
         _ = SettingsReducer.reduce(&state, .testButton(mouse: "*", button: 3, expected: .rightClick, id: id, now: 1))
