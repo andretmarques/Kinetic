@@ -16,6 +16,7 @@ public final class UpdateMonitor {
         return nil
     }
 
+    public var hasKnownInstalledVersion: Bool { installed != "Unknown" }
     public var isChecking: Bool { request != nil }
 
     private static let interval: TimeInterval = 86_400
@@ -43,7 +44,7 @@ public final class UpdateMonitor {
     }
 
     public func start() {
-        guard schedule == nil, installed != "Unknown" else { return }
+        guard schedule == nil, hasKnownInstalledVersion else { return }
         schedule = Task { [weak self, sleep] in
             while !Task.isCancelled {
                 if let request = self?.request {

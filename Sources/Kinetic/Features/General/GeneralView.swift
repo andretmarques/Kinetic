@@ -143,7 +143,7 @@ struct GeneralView: View {
             Button("Check for Updates") {
                 updates.checkNow()
             }
-            .disabled(updates.isChecking)
+            .disabled(!updates.hasKnownInstalledVersion || updates.isChecking)
 
             if updates.isChecking {
                 Text("Checking…")
@@ -167,8 +167,14 @@ struct GeneralView: View {
         } header: {
             Text("Updates")
         } footer: {
-            Text("Settings checks GitHub once a day while open. You can also check now.")
-                .foregroundStyle(.secondary)
+            Group {
+                if updates.hasKnownInstalledVersion {
+                    Text("Settings checks GitHub once a day while open. You can also check now.")
+                } else {
+                    Text("Kinetic can’t check for updates because the installed version is unknown.")
+                }
+            }
+            .foregroundStyle(.secondary)
         }
     }
 }

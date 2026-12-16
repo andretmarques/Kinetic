@@ -274,6 +274,7 @@ import Testing
                 defer { context.clean() }
                 let monitor = context.makeMonitor(checker: client)
                 defer { monitor.stop() }
+                #expect(monitor.hasKnownInstalledVersion)
                 try await context.run(monitor, automatic: automatic)
                 if body == eligible {
                     #expect(monitor.release?.url.absoluteString == "https://github.com/andretmarques/Kinetic/releases/tag/beta-10")
@@ -320,6 +321,7 @@ import Testing
             await monitor.schedule?.value
             await monitor.request?.value
             #expect(monitor.installed == "Unknown")
+            #expect(!monitor.hasKnownInstalledVersion)
             #expect(await recorder.requests.isEmpty)
             monitor.stop()
         }
