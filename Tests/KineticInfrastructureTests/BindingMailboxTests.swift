@@ -62,6 +62,55 @@ import Testing
         #expect(try repo.requestCancellation(id, writer: test.writer)?.phase == .cancelled)
     }
 
+    @Test func failedProfileCancellationKeepsArmPending() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let (repo, config, savedStatus) = try clickFixture(in: directory)
+        let mouse = DeviceInfo(kind: .mouse, vendorID: 1, productID: 2, name: "Mouse", isApple: false, isBuiltIn: false)
+        var status = savedStatus
+        status.devices = [mouse]
+        var state = SettingsState(config: config, status: status)
+        state.agentRunning = true
+        state.section = .buttons
+        _ = SettingsReducer.reduce(&state, .statusLoaded(status, live: true))
+        _ = SettingsReducer.reduce(&state, .buttonsScreenAppeared)
+        let id = UUID()
+        _ = SettingsReducer.reduce(&state, .testButton(mouse: "*", button: 3, expected: .rightClick, id: id, now: 10))
+        let test = try #require(state.buttonTest)
+        try #require(try repo.beginTest(test, expected: config))
+
+        try #require(try repo.advanceTest(test, to: .ready))
+        let ready = try #require(try repo.readTest(id))
+        #expect(SettingsReducer.reduce(&state, .testChanged(ready)) == [.confirmButtonTest(id)])
+        try #require(try repo.advanceTest(ready, to: .confirmed))
+        let confirmed = try #require(try repo.readTest(id))
+        #expect(SettingsReducer.reduce(&state, .testChanged(confirmed)) == [.stopLearning])
+        try #require(try repo.takeTest(confirmed) { _, _ in true } == .rightClick)
+        #expect(SettingsReducer.reduce(&state, .selectMouse(mouse.key, now: 1)) == [.cancelButtonTest(id), .discardProfile(1)])
+
+        let lock = directory.appendingPathComponent(".config.lock")
+        try FileManager.default.removeItem(at: lock)
+        try FileManager.default.createDirectory(at: lock, withIntermediateDirectories: false)
+        #expect(throws: CocoaError.self) { try repo.requestCancellation(id, writer: test.writer) }
+        try FileManager.default.removeItem(at: lock)
+
+        let armed = try #require(try repo.readTest(id))
+        try #require(armed.phase == .armed(armedAt: 10))
+        #expect(SettingsReducer.reduce(&state, .testChanged(armed)).isEmpty)
+        #expect(!state.isIdentifyingButtons && !state.canTestButton(3))
+        #expect(state.buttonTestCancellationID == id && state.buttonTest == nil)
+        let cancelling = try #require(try repo.requestCancellation(id, writer: test.writer))
+        try #require(cancelling.phase == .cancelling(armedAt: 10))
+        #expect(SettingsReducer.reduce(&state, .testChanged(cancelling)).isEmpty)
+        #expect(!state.isIdentifyingButtons && !state.canTestButton(3))
+        #expect(state.buttonTestCancellationID == id && state.buttonTest == nil)
+        #expect(state.shouldWakeButtonTest(cancelling))
+        try #require(try repo.advanceTest(cancelling, to: .cancelled))
+        let cancelled = try #require(try repo.readTest(id))
+        #expect(SettingsReducer.reduce(&state, .testChanged(cancelled)) == [.finishButtonTest(id), .startLearning])
+        #expect(state.canTestButton(3) && state.isIdentifyingButtons)
+    }
+
     @Test func interruptedConfigEditInvalidatesConfirmedTest() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

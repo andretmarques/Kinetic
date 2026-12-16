@@ -66,7 +66,8 @@ public struct SettingsState: Equatable, Sendable {
     public var shortcutNames: [String] = []
 
     public fileprivate(set) var buttonsVisible = false
-    public fileprivate(set) var buttonTest: BindingTest?
+    fileprivate var trackedButtonTest: BindingTest?
+    public var buttonTest: BindingTest? { buttonTestAction == nil ? nil : trackedButtonTest }
     public fileprivate(set) var buttonTestCancellationID: UUID?
     public fileprivate(set) var buttonTestAction: KineticAction?
     fileprivate var testResultMissing = false
@@ -76,16 +77,38 @@ public struct SettingsState: Equatable, Sendable {
             && banner == nil && !config.paused && !isOnboardingPresented
     }
 
-    private var hasPendingButtonTest: Bool { buttonTest?.phase.isSettled == false }
+    private var hasPendingButtonTest: Bool { trackedButtonTest?.phase.isSettled == false }
+
+    public var buttonTestCancellationMessage: String? {
+        guard hasPendingButtonTest, buttonTestAction == nil else { return nil }
+        return "Waiting for the previous test to end. Its action may still run. Wait before pressing a mouse button."
+    }
 
     public var isIdentifyingButtons: Bool {
         buttonsVisible && section == .buttons && isListening && !isOnboardingPresented
+            && buttonTestCancellationMessage == nil
             && !(hasPendingButtonTest && buttonTestAction?.category == .mouse && buttonTest?.phase != .requested
                  && buttonTest?.phase != .ready)
     }
 
     public var buttonTestMessage: String? {
         testResultMissing ? "No result received" : buttonTest?.phase.message
+    }
+
+    public func acceptsButtonTestUpdate(_ test: BindingTest) -> Bool {
+        guard let current = trackedButtonTest else { return false }
+        return current.id == test.id && current.writer == test.writer && current.mouse == test.mouse
+            && current.button == test.button && current.issued == test.issued && current.phase.canObserve(test.phase)
+    }
+
+    public func shouldTimeOutButtonTest(_ test: BindingTest, now: UInt64) -> Bool {
+        guard trackedButtonTest == test, !test.phase.isSettled else { return false }
+        var deadline = test.deadline
+        if buttonTestCancellationID == test.id, test.phase == .confirmed {
+            // The agent may have installed an arm while mailbox reads were failing.
+            deadline += min(BindingTest.armLifetime, UInt64.max - deadline)
+        }
+        return now >= deadline && now - deadline >= BindingTest.handshake
     }
 
     public func shouldWakeButtonTest(_ test: BindingTest) -> Bool {
@@ -263,13 +286,19 @@ public enum SettingsReducer: Reducer {
            !state.canUseButtonTest || state.status.writer != test.writer || state.selectedMouseKey != test.mouse
            || previousConfig != state.config || intentRestartsAgent(intent)
            || !test.isSelectable(in: state.config, devices: state.status.devices) {
-            state.buttonTest = nil
             state.buttonTestAction = nil
             state.testResultMissing = false
-            effects.insert(test.phase.isSettled ? .finishButtonTest(test.id) : .cancelButtonTest(test.id), at: 0)
+            if test.phase.isSettled {
+                state.trackedButtonTest = nil
+            } else {
+                effects.insert(.cancelButtonTest(test.id), at: 0)
+            }
         }
         for effect in effects {
-            if case let .cancelButtonTest(id) = effect { state.buttonTestCancellationID = id }
+            if case let .cancelButtonTest(id) = effect, let test = state.trackedButtonTest,
+               test.id == id, !test.phase.isSettled {
+                state.buttonTestCancellationID = id
+            }
         }
         if wasIdentifying != state.isIdentifyingButtons {
             let effect: SettingsEffect = state.isIdentifyingButtons ? .startLearning : .stopLearning
@@ -380,30 +409,33 @@ public enum SettingsReducer: Reducer {
             guard state.selectedMouseKey == mouse, state.canTestButton(button), let writer = state.status.writer else { return [] }
             let test = BindingTest(id: id, writer: writer, mouse: mouse, button: button, issued: now)
             guard test.assignment(in: state.config) == expected else { return [] }
-            state.buttonTest = test
+            state.trackedButtonTest = test
             state.buttonTestAction = expected
             state.testResultMissing = false
             return [.beginButtonTest(test)]
 
         case let .testChanged(test):
-            guard let current = state.buttonTest, current.id == test.id, current.writer == test.writer,
-                  current.mouse == test.mouse, current.button == test.button, current.issued == test.issued,
-                  current.phase.canObserve(test.phase) else { return [] }
-            state.buttonTest = test
+            guard state.acceptsButtonTestUpdate(test) else { return [] }
+            state.trackedButtonTest = test
             if test.phase == .ready, state.buttonTestCancellationID != test.id {
                 return [.confirmButtonTest(test.id)]
             }
-            return test.phase.isSettled ? [.finishButtonTest(test.id)] : []
+            guard test.phase.isSettled else { return [] }
+            state.buttonTestCancellationID = nil
+            if state.buttonTestAction == nil { state.trackedButtonTest = nil }
+            return [.finishButtonTest(test.id)]
 
         case .cancelButtonTest:
             guard let test = state.buttonTest, test.phase.canCancel else { return [] }
             return [.cancelButtonTest(test.id)]
 
         case let .testUnavailable(id, missingResult):
-            guard var test = state.buttonTest, test.id == id, !test.phase.isSettled else { return [] }
+            guard var test = state.trackedButtonTest, test.id == id, !test.phase.isSettled,
+                  missingResult || state.buttonTest != nil else { return [] }
             test.phase = .unavailable
-            state.buttonTest = test
-            state.testResultMissing = missingResult
+            state.buttonTestCancellationID = nil
+            state.trackedButtonTest = state.buttonTestAction == nil ? nil : test
+            state.testResultMissing = missingResult && state.buttonTestAction != nil
             return missingResult ? [.cancelButtonTest(id), .finishButtonTest(id)] : [.finishButtonTest(id)]
 
         case let .buttonPressed(button):

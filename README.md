@@ -102,7 +102,7 @@ Everything lives in five sections of the settings window. Changes apply straight
    - **Custom:** any keyboard shortcut, any app, or a macOS Shortcut
 3. To try the saved assignment in the profile you’re editing, use **Test** or **Arm**. **Test** runs the action immediately in the frontmost app. For a click remap, choose **Arm**, wait for the target instructions, then switch apps if needed. Move the pointer to the target and press the named button within 10 seconds. Other buttons follow the live profile while you aim.
 
-Choose **Cancel** to end a pending test. Leaving the Buttons screen or changing settings also ends it. If the test has already caught the press, it still handles that press through release. Buttons with the same number on different mice can trigger the same test. **Sent** means Kinetic sent the input or the system tool reported success. Check the target app for the effect.
+Choosing **Cancel**, switching profiles, leaving Buttons or editing settings asks Kinetic to cancel the test. Its action may still run. Wait for the warning to clear before pressing a mouse button. If the test has already caught the press, it still handles that press through release. Buttons with the same number on different mice can trigger the same test. **Sent** means Kinetic sent the input or the system tool reported success. Check the target app for the effect.
 
 The left and right buttons can't be remapped. If Settings says “Switch to Desktop 2” is off, turn it on in **System Settings → Keyboard → Keyboard Shortcuts → Mission Control**. Press the same mouse button or F-key again. Settings clears the message when Kinetic sends the shortcut. You can tell it worked when macOS switches desktops.
 

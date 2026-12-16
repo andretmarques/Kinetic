@@ -67,7 +67,8 @@ final class SettingsEffectHandler {
         case .startLearning:
             startLearning()
         case .stopLearning:
-            stopLearning()
+            // Cancellation can settle synchronously and restart learning before this effect runs.
+            if !store.state.isIdentifyingButtons { stopLearning() }
         case let .clearHighlight(generation):
             clearHighlight(generation: generation)
         case let .exportSettings(config):
@@ -286,11 +287,11 @@ final class SettingsEffectHandler {
     }
 
     private func readTest(_ id: UUID) {
-        guard pollingTest?.id == id, let update = try? repository.readTest(id) else { return }
+        guard pollingTest?.id == id, let update = try? repository.readTest(id),
+              store.state.acceptsButtonTestUpdate(update) else { return }
         pollingTest = update
         store.send(.testChanged(update))
-        if update.phase.isSettled { finishTest(id) }
-        else if !update.phase.canCancel { allowTermination() }
+        if !update.phase.isSettled && !update.phase.canCancel { allowTermination() }
     }
 
     private func pollTest(_ id: UUID) {
@@ -298,14 +299,8 @@ final class SettingsEffectHandler {
         readTest(id)
         guard let test = pollingTest, test.id == id else { return }
         let now = DispatchTime.now().uptimeNanoseconds
-        var deadline = test.deadline
-        if store.state.buttonTestCancellationID == id, test.phase == .confirmed {
-            // The agent may have installed an arm while mailbox reads were failing.
-            deadline += min(BindingTest.armLifetime, UInt64.max - deadline)
-        }
-        if now >= deadline, now - deadline >= BindingTest.handshake {
+        if store.state.shouldTimeOutButtonTest(test, now: now) {
             store.send(.testUnavailable(id))
-            finishTest(id)
             return
         }
         if store.state.shouldWakeButtonTest(test) { wakeTest(id) }
@@ -334,12 +329,12 @@ final class SettingsEffectHandler {
 
     private func cancelTest(_ id: UUID) {
         guard let tracked = pollingTest, tracked.id == id, tracked.phase.canCancel else { return }
-        if let cancelled = try? repository.requestCancellation(id, writer: tracked.writer) {
+        if let cancelled = try? repository.requestCancellation(id, writer: tracked.writer),
+           store.state.acceptsButtonTestUpdate(cancelled) {
             pollingTest = cancelled
             wakeTest(id)
             store.send(.testChanged(cancelled))
-            if cancelled.phase.isSettled { finishTest(id) }
-            else { allowTermination() }
+            if !cancelled.phase.isSettled && !cancelled.phase.canCancel { allowTermination() }
         }
     }
 

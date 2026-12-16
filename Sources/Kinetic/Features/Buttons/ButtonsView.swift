@@ -11,14 +11,18 @@ struct ButtonsView: View {
             MouseProfileBanner(showsActiveProfile: true)
 
             Section {
-                if let test = state.buttonTest, let action = state.buttonTestAction {
-                    testStatus(test, action: action)
-                }
-                if state.isIdentifyingButtons {
-                    PressPrompt(button: state.highlightedButton, isListening: state.isListening)
-                } else if state.buttonTest == nil {
-                    Text("Button identification and tests need Kinetic Agent to be active.")
-                        .foregroundStyle(.secondary)
+                if let warning = state.buttonTestCancellationMessage {
+                    Text(warning)
+                } else {
+                    if let test = state.buttonTest, let action = state.buttonTestAction {
+                        testStatus(test, action: action)
+                    }
+                    if state.isIdentifyingButtons {
+                        PressPrompt(button: state.highlightedButton, isListening: state.isListening)
+                    } else if state.buttonTest == nil {
+                        Text("Button identification and tests need Kinetic Agent to be active.")
+                            .foregroundStyle(.secondary)
+                    }
                 }
             } footer: {
                 if state.isIdentifyingButtons {
@@ -80,6 +84,7 @@ struct ButtonsView: View {
 
     private var testAnnouncement: String? {
         let state = store.state
+        if let warning = state.buttonTestCancellationMessage { return warning }
         guard let test = state.buttonTest, let action = state.buttonTestAction,
               let message = state.buttonTestMessage else { return nil }
         let status = if case .armed = test.phase { test.targetInstructions } else { message }
