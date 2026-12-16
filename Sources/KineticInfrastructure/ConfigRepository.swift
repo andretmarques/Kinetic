@@ -57,6 +57,16 @@ public struct ConfigRepository: Sendable {
         return try Self.decodeSavedConfig(from: data)
     }
 
+    private func committedConfig(_ decode: (Data) throws -> KineticConfig) throws -> KineticConfig? {
+        do {
+            return try decode(Data(contentsOf: configURL))
+        } catch CocoaError.fileReadNoSuchFile {
+            var backup = stat()
+            guard lstat(backupURL.path, &backup) == -1, errno == ENOENT else { return nil }
+            return KineticConfig()
+        }
+    }
+
     private func loadConfigLocked() -> KineticConfig {
         if let config = try? readConfig() { return config }
         rename(configURL.path, backupURL.path)
@@ -84,6 +94,16 @@ public struct ConfigRepository: Sendable {
     public func saveStatus(_ status: AgentStatus) throws {
         try withExclusiveLock {
             try writeAtomically(status, to: statusURL)
+        }
+    }
+
+    /// An icon reversal can reach disk before the agent receives its notification.
+    public func retireStatus(_ status: AgentStatus, forMenuBarIcon target: Bool) throws -> Bool {
+        try withExclusiveLock {
+            guard status.requestID == nil, status.writer == nil, status.writerPID == nil,
+                  try committedConfig(Self.decodeSavedConfig)?.showMenuBarIcon == target else { return false }
+            try writeAtomically(status, to: statusURL)
+            return true
         }
     }
 
@@ -145,14 +165,7 @@ public struct ConfigRepository: Sendable {
                 guard request.ready, request.isCurrent(at: time), request == (try loadProfile(for: bundle)),
                       request.writer == status.writer else { return nil }
             }
-            let config: KineticConfig
-            do {
-                config = try Self.decodeProfileConfig(from: Data(contentsOf: configURL))
-            } catch CocoaError.fileReadNoSuchFile {
-                var backup = stat()
-                guard lstat(backupURL.path, &backup) == -1, errno == ENOENT else { return nil }
-                config = KineticConfig()
-            }
+            guard let config = try committedConfig(Self.decodeProfileConfig) else { return nil }
             guard status.confirmedProfile(config: config).key != nil, hasLiveProfileWriter(status) else { return nil }
             let finished = now()
             guard finished < deadline else { return nil }

@@ -144,6 +144,136 @@ import Testing
         #expect(repository.loadStatus() == AgentStatus())
     }
 
+    private func stampedStatus() -> AgentStatus {
+        var status = AgentStatus(eventTapActive: true, devices: [
+            DeviceInfo(kind: .mouse, vendorID: 1, productID: 2, name: "A", isApple: false, isBuiltIn: false),
+        ])
+        status.profile = .shared
+        status.requestID = UUID()
+        status.writer = UUID()
+        status.writerPID = 42
+        return status
+    }
+
+    @Test(arguments: [false, true]) func retirementRequiresCommittedIcon(target: Bool) throws {
+        let agent = makeRepository()
+        defer { try? FileManager.default.removeItem(at: agent.directory) }
+        let settings = ConfigRepository(directory: agent.directory)
+        let file = agent.directory.appendingPathComponent("status.json")
+        let config = agent.directory.appendingPathComponent("config.json")
+        let bundle = agent.directory.appendingPathComponent("Kinetic.app")
+        let live = stampedStatus()
+        let writer = try #require(live.writer)
+        let click = try agent.beginProfile(for: bundle, writer: writer, now: 1)
+        try #require(try agent.markReady(click, now: 1))
+        let ready = try #require(settings.readyProfile(for: bundle, now: 1))
+        try agent.saveStatus(live)
+        let proof = try Data(contentsOf: file)
+        var snapshot = AgentStatus(eventTapActive: true, devices: live.devices, fnLocked: true)
+        snapshot.profile = .shared
+
+        try settings.update(.setShowMenuBarIcon(target))
+        try settings.update(.setShowMenuBarIcon(!target))
+        #expect(try !agent.retireStatus(snapshot, forMenuBarIcon: target))
+        #expect(try Data(contentsOf: file) == proof)
+        #expect(settings.readyProfile(for: bundle, now: 1) == ready)
+
+        try settings.update(.setShowMenuBarIcon(target))
+        try settings.update(.setPointerSpeed(mouse: "*", 4))
+        let saved = try Data(contentsOf: config)
+        var invalid = snapshot
+        invalid.writer = writer
+        #expect(try !agent.retireStatus(invalid, forMenuBarIcon: target))
+        invalid.writer = nil
+        invalid.writerPID = 42
+        #expect(try !agent.retireStatus(invalid, forMenuBarIcon: target))
+        invalid.writerPID = nil
+        invalid.requestID = live.requestID
+        #expect(try !agent.retireStatus(invalid, forMenuBarIcon: target))
+        #expect(try Data(contentsOf: file) == proof)
+
+        #expect(try agent.retireStatus(snapshot, forMenuBarIcon: target))
+        #expect(settings.loadStatus() == snapshot)
+        #expect(try Data(contentsOf: config) == saved)
+        #expect(settings.readyProfile(for: bundle, now: 1) == ready)
+        try settings.update(.setShowMenuBarIcon(!target))
+        #expect(agent.loadConfig().showMenuBarIcon == !target)
+        #expect(settings.loadStatus() == snapshot)
+        try agent.saveStatus(live)
+        #expect(settings.loadStatus() == live)
+    }
+
+    @Test func retirementReadsSavedIcon() throws {
+        let agent = makeRepository()
+        let settings = ConfigRepository(directory: agent.directory)
+        let files = FileManager.default
+        defer { try? files.removeItem(at: agent.directory) }
+        let config = agent.directory.appendingPathComponent("config.json")
+        let backup = agent.directory.appendingPathComponent("config.corrupt.json")
+        let live = stampedStatus()
+        let snapshot = AgentStatus(eventTapActive: true)
+        let defaultIcon = KineticConfig().showMenuBarIcon
+        func check(_ target: Bool) throws {
+            try agent.saveStatus(live)
+            #expect(try !agent.retireStatus(snapshot, forMenuBarIcon: !target))
+            #expect(settings.loadStatus() == live)
+            #expect(try agent.retireStatus(snapshot, forMenuBarIcon: target))
+            #expect(settings.loadStatus() == snapshot)
+        }
+
+        try check(defaultIcon)
+        #expect(!files.fileExists(atPath: config.path))
+        let legacy = Data(#"{"showMenuBarIcon":false}"#.utf8)
+        try legacy.write(to: config)
+        try check(false)
+        #expect(try Data(contentsOf: config) == legacy)
+        let omitted = Data("{}".utf8)
+        try omitted.write(to: config)
+        try check(defaultIcon)
+        #expect(try Data(contentsOf: config) == omitted)
+
+        let malformed = Data("{".utf8)
+        try malformed.write(to: config)
+        try agent.saveStatus(live)
+        #expect(throws: DecodingError.self) { try agent.retireStatus(snapshot, forMenuBarIcon: true) }
+        #expect(settings.loadStatus() == live)
+        #expect(try Data(contentsOf: config) == malformed)
+        try files.moveItem(at: config, to: backup)
+        #expect(try !agent.retireStatus(snapshot, forMenuBarIcon: defaultIcon))
+        #expect(settings.loadStatus() == live)
+        #expect(!files.fileExists(atPath: config.path))
+        try files.createDirectory(at: config, withIntermediateDirectories: false)
+        #expect(throws: CocoaError.self) { try agent.retireStatus(snapshot, forMenuBarIcon: true) }
+        #expect(settings.loadStatus() == live)
+        #expect(try files.contentsOfDirectory(atPath: config.path).isEmpty)
+        #expect(try Data(contentsOf: backup) == malformed)
+    }
+
+    @Test func retirementFailurePreservesProof() throws {
+        let agent = makeRepository()
+        let settings = ConfigRepository(directory: agent.directory)
+        let files = FileManager.default
+        defer { try? files.removeItem(at: agent.directory) }
+        let status = agent.directory.appendingPathComponent("status.json")
+        let lock = agent.directory.appendingPathComponent(".config.lock")
+        let saved = agent.directory.appendingPathComponent("saved-fixture")
+        let snapshot = AgentStatus(eventTapActive: true)
+        try settings.update(.setShowMenuBarIcon(false))
+        try agent.saveStatus(stampedStatus())
+        let proof = try Data(contentsOf: status)
+        for obstruction in [lock, status] {
+            try files.moveItem(at: obstruction, to: saved)
+            try files.createDirectory(at: obstruction, withIntermediateDirectories: false)
+            #expect(throws: CocoaError.self) { try agent.retireStatus(snapshot, forMenuBarIcon: false) }
+            try files.removeItem(at: obstruction)
+            try files.moveItem(at: saved, to: obstruction)
+            #expect(try Data(contentsOf: status) == proof)
+            #expect(try !files.contentsOfDirectory(atPath: agent.directory.path).contains { $0.hasPrefix(".kinetic.") })
+        }
+        #expect(try agent.retireStatus(snapshot, forMenuBarIcon: false))
+        #expect(settings.loadStatus() == snapshot)
+    }
+
     @Test func profileHandoff() async throws {
         let agent = makeRepository()
         let settings = ConfigRepository(directory: agent.directory, profileAgentPIDs: { [42] })

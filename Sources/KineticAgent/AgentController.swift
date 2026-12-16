@@ -137,7 +137,7 @@ final class AgentController {
     private func relaunch() {
         guard needsRelaunch else { return }
         // execv preserves the PID. Retire the last reply before Settings can mistake it for the new agent's.
-        guard (try? repository.saveStatus(store.state.status)) != nil else { return }
+        guard (try? repository.retireStatus(store.state.status, forMenuBarIcon: store.state.config.showMenuBarIcon)) == true else { return }
         AgentChannel.post(.statusChanged)
         _ = revokeProfileOpen()
         if let path = Bundle.main.executablePath {
