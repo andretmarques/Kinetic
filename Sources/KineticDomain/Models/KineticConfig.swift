@@ -219,10 +219,16 @@ public struct KineticConfig: Codable, Equatable, Sendable {
     public func isEnabled(_ device: DeviceInfo) -> Bool { !device.isBuiltIn && !hiddenDevices.contains(device.key) }
     /// Events don't say which mouse they came from, so per-mouse scroll and button settings apply only to a lone mouse.
     public func activeMouseProfileKey(devices: [DeviceInfo]) -> String {
-        let mice = devices.filter { $0.kind == .mouse && isEnabled($0) }
-        if mice.count == 1, self.mice[mice[0].key] != nil { return mice[0].key }
-        return Self.allMiceKey
+        mouseProfileUse(devices: devices).key ?? Self.allMiceKey
     }
+
+    public func mouseProfileUse(devices: [DeviceInfo]) -> MouseProfileUse {
+        let mice = devices.filter { $0.kind == .mouse && isEnabled($0) }
+        guard let mouse = mice.first else { return .noMouse }
+        guard mice.count == 1 else { return .multiple }
+        return self.mice[mouse.key] == nil ? .shared : .device(key: mouse.key, name: mouse.name)
+    }
+
     public func mouseProfile(for deviceKey: String?) -> MouseProfile {
         if let deviceKey, let own = mice[deviceKey] {
             return own

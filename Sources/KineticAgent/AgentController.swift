@@ -19,17 +19,21 @@ final class AgentController {
     private let pointer: PointerApplier
     private let keyMapper: KeyMapper
     private let wakeMonitor = WakeMonitor()
+    private let launchShowsMenuBarIcon: Bool
     private let menuBar: MenuBarModule?
     private var removalCheck = AppRemovalCheck()
 
     private var observers: [NSObjectProtocol] = []
     private var statusTimer: Timer?
+    private let profileWriter = UUID()
+    private var answeredProfile: UUID?
     private var terminationSource: DispatchSourceSignal?
 
     init() {
         let config = repository.loadConfig()
         store = Store(initialState: AgentState(config: config))
-        menuBar = config.showMenuBarIcon ? MenuBarModule() : nil
+        launchShowsMenuBarIcon = config.showMenuBarIcon
+        menuBar = launchShowsMenuBarIcon ? MenuBarModule() : nil
         tap = EventTap(actions: actions)
         pointer = PointerApplier(directory: repository.directory)
         keyMapper = KeyMapper(directory: repository.directory)
@@ -77,6 +81,7 @@ final class AgentController {
     }
 
     private func quit() {
+        _ = revokeProfileOpen()
         pointer.restore()
         keyMapper.restore()
         exit(EXIT_SUCCESS)
@@ -123,9 +128,18 @@ final class AgentController {
         others.filter { kill($0, 0) == 0 }.forEach { kill($0, SIGKILL) }
     }
 
+    private var needsRelaunch: Bool {
+        store.state.config.showMenuBarIcon != launchShowsMenuBarIcon
+    }
+
     /// AppKit can't be unloaded, and the icon setting decides whether it gets loaded at all,
     /// so changing it starts this same process over.
-    private func relaunch() -> Never {
+    private func relaunch() {
+        guard needsRelaunch else { return }
+        // execv preserves the PID. Retire the last reply before Settings can mistake it for the new agent's.
+        guard (try? repository.retireStatus(store.state.status, forMenuBarIcon: store.state.config.showMenuBarIcon)) == true else { return }
+        AgentChannel.post(.statusChanged)
+        _ = revokeProfileOpen()
         if let path = Bundle.main.executablePath {
             var arguments: [UnsafeMutablePointer<CChar>?] = [strdup(path), nil]
             execv(path, &arguments)
@@ -146,10 +160,11 @@ final class AgentController {
                 }
             }
         case let .publish(status):
-            try? repository.saveStatus(status)
-            AgentChannel.post(.statusChanged)
+            publish(status)
         case let .persist(edit):
             persist(edit)
+        case .finishMenu:
+            store.send(.menuFinished(repository.loadConfig()))
         case .renderMenu:
             menuBar?.render(MenuBarModel(state: store.state))
         case let .requestPermission(permission):
@@ -157,8 +172,11 @@ final class AgentController {
             observeStatus()
         case .openSettings:
             openSettingsApp()
+        case .openProfile:
+            openSettingsApp(showProfile: true)
         case .relaunch:
             relaunch()
+            store.send(.relaunchDeferred)
         case .stop:
             quit()
         case .quit:
@@ -168,9 +186,8 @@ final class AgentController {
     }
 
     private func persist(_ edit: ConfigEdit) {
-        guard let config = try? repository.update(edit) else { return }
+        guard (try? repository.update(edit)) != nil else { return }
         AgentChannel.post(.configChanged)
-        store.send(.configLoaded(config))
     }
 
     private func observeMessages() {
@@ -180,8 +197,15 @@ final class AgentController {
         observe(.reapplyRequested) { controller, _ in
             controller.store.send(.reapplyRequested)
         }
-        observe(.statusRequested) { controller, _ in
+        observe(.statusRequested) { controller, payload in
+            guard let payload else {
+                controller.observeStatus()
+                return
+            }
+            guard let nonce = UUID(uuidString: payload) else { return }
+            controller.store.send(.configLoaded(controller.repository.loadConfig()))
             controller.observeStatus()
+            controller.publish(controller.store.state.status, answering: nonce)
         }
         observe(.permissionRequested) { controller, payload in
             if let payload, let permission = Permission(rawValue: payload) {
@@ -210,6 +234,7 @@ final class AgentController {
         let timer = Timer(timeInterval: Self.statusCheckInterval, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.confirmAppRemoval()
+                self?.relaunch()
                 self?.tap.reviveIfDisabled()
                 self?.observeStatus()
             }
@@ -240,12 +265,61 @@ final class AgentController {
         }
     }
 
-    private func openSettingsApp() {
-        let enclosingApp = Bundle.main.bundleURL
+    private func publish(_ status: AgentStatus, answering nonce: UUID? = nil) {
+        var stamped = status
+        stamped.writer = profileWriter
+        stamped.writerPID = getpid()
+        stamped.requestID = nonce ?? answeredProfile
+        guard (try? repository.saveStatus(stamped)) != nil else { return }
+        answeredProfile = stamped.requestID
+        AgentChannel.post(.statusChanged)
+    }
+
+    private var enclosingApp: URL {
+        Bundle.main.bundleURL
             .deletingLastPathComponent()
             .deletingLastPathComponent()
             .deletingLastPathComponent()
             .deletingLastPathComponent()
-        SystemOpener.open(path: enclosingApp.path)
+    }
+
+    private func revokeProfileOpen() -> Bool {
+        do {
+            try repository.revokeProfile(writer: profileWriter)
+            return true
+        } catch {
+            SystemBeep.play()
+            return false
+        }
+    }
+
+    private func openSettingsApp(showProfile: Bool = false) {
+        let bundle = enclosingApp
+        guard showProfile else {
+            if revokeProfileOpen() { SystemOpener.open(path: bundle.path) }
+            return
+        }
+        let request: ProfileOpen
+        do {
+            request = try repository.beginProfile(for: bundle, writer: profileWriter, now: ProcessInfo.processInfo.systemUptime)
+        } catch {
+            SystemBeep.play()
+            return
+        }
+        SystemOpener.open(path: bundle.path) { [weak self] in
+            guard let self else { return }
+            do {
+                if try repository.markReady(request, now: ProcessInfo.processInfo.systemUptime) {
+                    AgentChannel.post(.statusChanged)
+                }
+            } catch {
+                SystemBeep.play()
+            }
+        }
+        let expiry = request.clickedAt + ProfileOpen.lifetime
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(max(0, expiry - ProcessInfo.processInfo.systemUptime)))
+            try? self?.repository.revokeProfile(writer: request.writer, id: request.id)
+        }
     }
 }

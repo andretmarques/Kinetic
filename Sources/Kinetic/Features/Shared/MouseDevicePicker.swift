@@ -15,7 +15,7 @@ struct MouseDevicePicker: View {
         Button {
             isShowingOptions.toggle()
         } label: {
-            Text(selectedTitle)
+            Text("Editing: \(selectedTitle)")
                 .lineLimit(1)
                 .frame(minWidth: 150)
                 .padding(.horizontal, 18)
@@ -28,7 +28,7 @@ struct MouseDevicePicker: View {
                 .contentShape(.rect)
         }
         .fixedSize()
-        .accessibilityLabel("Mouse")
+        .accessibilityLabel("Editing")
         .accessibilityValue(selectedTitle)
         .popover(isPresented: $isShowingOptions, arrowEdge: .bottom) {
             VStack(spacing: 2) {

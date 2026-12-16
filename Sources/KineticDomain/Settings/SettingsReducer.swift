@@ -1,3 +1,24 @@
+import Foundation
+
+public enum SettingsSection: String, CaseIterable, Sendable {
+    case pointer = "Pointer"
+    case scrolling = "Scrolling"
+    case buttons = "Buttons"
+    case keyboard = "Keyboard"
+    case general = "General"
+}
+
+public enum ProfilePurpose: Equatable, Sendable {
+    case refresh, editor
+    case menu(ProfileOpen)
+}
+
+public struct PendingProfile: Equatable, Sendable {
+    public let id: UUID
+    public let purpose: ProfilePurpose
+    public let deadline: TimeInterval
+}
+
 public enum AgentRegistration: Equatable, Sendable {
     case enabled, requiresApproval, notRegistered, unavailable
 }
@@ -28,6 +49,10 @@ public struct SettingsState: Equatable, Sendable {
     public var config: KineticConfig
     public var status: AgentStatus
     public var agentRunning = false
+    public var section: SettingsSection? = .pointer
+    public fileprivate(set) var liveProfile: MouseProfileUse = .unavailable
+    public fileprivate(set) var pendingProfile: PendingProfile?
+    public fileprivate(set) var profileClickCutoff: TimeInterval = -.infinity
     public var registration: AgentRegistration = .notRegistered
     public var recovery = AgentRecovery()
     public var selectedMouseKey = KineticConfig.allMiceKey
@@ -42,6 +67,10 @@ public struct SettingsState: Equatable, Sendable {
     public init(config: KineticConfig, status: AgentStatus) {
         self.config = config
         self.status = status
+    }
+
+    public func confirmedProfile(from status: AgentStatus) -> MouseProfileUse {
+        agentRunning ? status.confirmedProfile(config: config) : .unavailable
     }
 
     public var mouse: MouseProfile {
@@ -113,12 +142,17 @@ public enum SettingsIntent: Sendable {
     case started
     case edit(ConfigEdit)
     case configLoaded(KineticConfig)
-    case statusLoaded(AgentStatus)
-    case agentObserved(isRunning: Bool, registration: AgentRegistration)
+    case statusLoaded(AgentStatus, live: Bool = false)
+    case agentObserved(isRunning: Bool, registration: AgentRegistration, now: TimeInterval = ProcessInfo.processInfo.systemUptime)
     case agentQuitByUser
     case repairFinished(didRegister: Bool)
 
-    case selectMouse(String)
+    case selectMouse(String, now: TimeInterval = ProcessInfo.processInfo.systemUptime)
+    case selectSection(SettingsSection?, now: TimeInterval)
+    case openProfile(now: TimeInterval = ProcessInfo.processInfo.systemUptime)
+    case beginProfile(UUID, purpose: ProfilePurpose, deadline: TimeInterval)
+    case expireProfile(UUID, now: TimeInterval = ProcessInfo.processInfo.systemUptime)
+    case confirmProfile(UUID, AgentStatus, now: TimeInterval)
     case buttonsScreenAppeared
     case buttonsScreenDisappeared
     case buttonPressed(Int)
@@ -148,6 +182,8 @@ public enum SettingsIntent: Sendable {
 }
 
 public enum SettingsEffect: Equatable, Sendable {
+    case requestProfile
+    case discardProfile(TimeInterval)
     case startObserving
     case ensureAgentRunning
     case persist(ConfigEdit)
@@ -180,22 +216,31 @@ public enum SettingsReducer: Reducer {
         case let .configLoaded(config):
             guard config != state.config else { return [] }
             state.config = config
+            invalidateProfileIfChanged(&state)
             reconcileSelection(&state)
             return []
 
-        case let .statusLoaded(status):
-            guard status != state.status else { return [] }
+        case let .statusLoaded(status, live):
             state.status = status
+            state.liveProfile = live ? state.confirmedProfile(from: status) : .unavailable
             reconcileSelection(&state)
             return []
 
-        case let .agentObserved(isRunning, registration):
+        case let .agentObserved(isRunning, registration, now):
+            if !isRunning && state.agentRunning {
+                state.pendingProfile = nil
+                state.profileClickCutoff = max(state.profileClickCutoff, now)
+                state.liveProfile = .unavailable
+            }
             state.agentRunning = isRunning
             state.registration = registration
             return recover(&state)
 
         case .agentQuitByUser:
             state.recovery.wasQuitByUser = true
+            state.agentRunning = false
+            state.pendingProfile = nil
+            state.liveProfile = .unavailable
             return []
 
         case let .repairFinished(didRegister):
@@ -206,8 +251,43 @@ public enum SettingsReducer: Reducer {
             }
             return []
 
-        case let .selectMouse(key):
+        case let .selectMouse(key, now):
             state.selectedMouseKey = key
+            return discardNavigation(&state, now: now)
+
+        case let .selectSection(section, now):
+            guard section != state.section else { return [] }
+            state.section = section
+            return discardNavigation(&state, now: now)
+
+        case let .openProfile(now):
+            return discardNavigation(&state, now: now) + [.requestProfile]
+
+        case let .beginProfile(id, purpose, deadline):
+            guard state.agentRunning else { return [] }
+            if purpose == .refresh, let pending = state.pendingProfile, pending.purpose != .refresh { return [] }
+            if case let .menu(request) = purpose {
+                guard request.clickedAt > state.profileClickCutoff else { return [] }
+                if case let .menu(previous) = state.pendingProfile?.purpose,
+                   request.id == previous.id || request.clickedAt < previous.clickedAt { return [] }
+            }
+            state.pendingProfile = PendingProfile(id: id, purpose: purpose, deadline: deadline)
+            return []
+
+        case let .expireProfile(id, _):
+            guard let pending = state.pendingProfile, pending.id == id else { return [] }
+            finishProfile(&state, pending: pending)
+            state.liveProfile = .unavailable
+            return []
+
+        case let .confirmProfile(id, status, now):
+            guard state.agentRunning, let pending = state.pendingProfile, pending.id == id else { return [] }
+            guard now < pending.deadline else { return reduce(&state, .expireProfile(id, now: now)) }
+            finishProfile(&state, pending: pending)
+            _ = reduce(&state, .statusLoaded(status, live: true))
+            guard pending.purpose != .refresh, !state.isOnboardingPresented, let key = state.liveProfile.key else { return [] }
+            state.selectedMouseKey = key
+            if case .menu = pending.purpose { state.section = .scrolling }
             return []
 
         case .buttonsScreenAppeared:
@@ -314,8 +394,26 @@ public enum SettingsReducer: Reducer {
 
     private static func apply(_ edit: ConfigEdit, to state: inout SettingsState) -> [SettingsEffect] {
         edit.apply(to: &state.config)
+        invalidateProfileIfChanged(&state)
         reconcileSelection(&state)
         return [.persist(edit)]
+    }
+
+    private static func discardNavigation(_ state: inout SettingsState, now: TimeInterval) -> [SettingsEffect] {
+        if state.pendingProfile?.purpose != .refresh { state.pendingProfile = nil }
+        state.profileClickCutoff = max(state.profileClickCutoff, now)
+        return [.discardProfile(state.profileClickCutoff)]
+    }
+
+    private static func finishProfile(_ state: inout SettingsState, pending: PendingProfile) {
+        state.pendingProfile = nil
+        if case let .menu(request) = pending.purpose {
+            state.profileClickCutoff = max(state.profileClickCutoff, request.clickedAt)
+        }
+    }
+
+    private static func invalidateProfileIfChanged(_ state: inout SettingsState) {
+        if state.liveProfile != state.confirmedProfile(from: state.status) { state.liveProfile = .unavailable }
     }
 
     private static func reconcileSelection(_ state: inout SettingsState) {

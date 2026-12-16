@@ -8,7 +8,7 @@ struct ButtonsView: View {
         let state = store.state
 
         Form {
-            MouseProfileBanner()
+            MouseProfileBanner(showsActiveProfile: true)
 
             Section {
                 PressPrompt(button: state.highlightedButton, isListening: state.isListening)

@@ -1,15 +1,7 @@
 import KineticDomain
 import SwiftUI
 
-enum SettingsSection: String, CaseIterable, Identifiable {
-    case pointer = "Pointer"
-    case scrolling = "Scrolling"
-    case buttons = "Buttons"
-    case keyboard = "Keyboard"
-    case general = "General"
-
-    var id: String { rawValue }
-
+private extension SettingsSection {
     var symbol: String {
         switch self {
         case .pointer: "cursorarrow.motionlines"
@@ -27,12 +19,11 @@ enum SettingsSection: String, CaseIterable, Identifiable {
 
 struct RootView: View {
     @Environment(SettingsStore.self) private var store
-    @State private var section: SettingsSection? = .pointer
     @State private var hasStarted = false
 
     var body: some View {
         NavigationSplitView {
-            List(SettingsSection.allCases, selection: $section) { section in
+            List(SettingsSection.allCases, id: \.self, selection: sectionBinding) { section in
                 Label(section.rawValue, systemImage: section.symbol)
                     .tag(section)
             }
@@ -50,7 +41,7 @@ struct RootView: View {
         }
         .toolbar {
             ToolbarItem(placement: .principal) {
-                if section?.editsMouse ?? true {
+                if store.state.section?.editsMouse ?? true {
                     MouseDevicePicker()
                 }
             }
@@ -73,13 +64,17 @@ struct RootView: View {
 
     @ViewBuilder
     private var detail: some View {
-        switch section ?? .pointer {
+        switch store.state.section ?? .pointer {
         case .pointer: PointerView()
         case .scrolling: ScrollingView()
         case .buttons: ButtonsView()
         case .keyboard: KeyboardView()
         case .general: GeneralView()
         }
+    }
+
+    private var sectionBinding: Binding<SettingsSection?> {
+        store.binding(\.section) { .selectSection($0, now: ProcessInfo.processInfo.systemUptime) }
     }
 
     private var onboardingBinding: Binding<Bool> {

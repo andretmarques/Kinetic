@@ -4,8 +4,25 @@ import SwiftUI
 struct MouseProfileBanner: View {
     @Environment(SettingsStore.self) private var store
 
+    var showsActiveProfile = false
+
     var body: some View {
         let state = store.state
+        if showsActiveProfile {
+            let profile = state.liveProfile
+            Section {
+                Text("Scrolling and buttons: \(profile.title)")
+                    .font(.callout)
+                if let reason = profile.reason {
+                    Text(reason)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                if profile.key != nil {
+                    Button("Open active profile") { store.send(.openProfile()) }
+                }
+            }
+        }
         if state.selectedMouseKey != KineticConfig.allMiceKey {
             Section {
                 if state.config.mice[state.selectedMouseKey] == nil {
@@ -24,11 +41,8 @@ struct MouseProfileBanner: View {
                         }
                     }
                 }
-                if state.externalMice.count > 1 {
-                    Label(
-                        "With more than one mouse connected, scrolling and buttons use “All Mice”, because macOS doesn't say which mouse an event came from. Pointer speed still applies per mouse.",
-                        systemImage: "info.circle"
-                    )
+                if !showsActiveProfile, let reason = state.config.mouseProfileUse(devices: state.status.devices).reason {
+                    Label("Scrolling and buttons use “All Mice”. \(reason)", systemImage: "info.circle")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 }

@@ -104,7 +104,7 @@ Everything lives in five sections of the settings window. Changes apply straight
 
 The left and right buttons can't be remapped. Jumping to a numbered desktop needs "Switch to Desktop" turned on in **System Settings → Keyboard → Keyboard Shortcuts → Mission Control**.
 
-**Using more than one mouse?** Pick one with the mouse menu at the top of the window to give it its own settings, or leave it on **All Mice**.
+The **Editing** picker selects which mouse settings you change. **Scrolling** and **Buttons** also show the profile Kinetic is using. A lone enabled mouse uses its own profile if it has one and **All Mice** otherwise. With several enabled mice, scrolling and buttons use **All Mice** because macOS can't tell which mouse sent the event. Pointer speed still applies per mouse. Click **Open active profile** to edit the live profile in the current section.
 
 ### Keyboard
 
@@ -125,7 +125,7 @@ Click any key in the grid to give it a different action. F-key settings apply to
 
 - **Keep Kinetic on** starts it at login.
 - **Pause all changes** puts everything back to macOS's behaviour until you turn it off.
-- **Show menu bar icon** adds a panel with quick switches for Kinetic, reverse scroll, acceleration and F-keys, plus a pointer speed slider. Turn it off to use the least memory.
+- **Show menu bar icon** adds a panel with quick switches for Kinetic, reverse scroll, acceleration and F-keys, plus a pointer speed slider. **Open active profile** in the panel opens Settings to that profile in **Scrolling**. The **Settings** tile opens the window as usual. Turn the icon off to use the least memory.
 - **Devices** lists what's connected. Some keyboards, mice and wireless receivers report themselves as both, so turn off whichever one yours isn't.
 - **Export** and **Import** move your settings to another Mac, **Reset to Defaults** clears them, and **Show setup again** reruns the setup.
 

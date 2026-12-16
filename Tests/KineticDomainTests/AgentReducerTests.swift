@@ -37,6 +37,26 @@ import Testing
         #expect(state.config == config)
     }
 
+    @Test func deferredRelaunchAppliesAcceptedConfig() {
+        var config = KineticConfig()
+        config.showMenuBarIcon.toggle()
+        config.paused = true
+
+        for intent in [AgentIntent.configLoaded(config), .menuFinished(config)] {
+            var state = AgentState(config: KineticConfig())
+            state.tapActive = true
+            state.publishedStatus = state.status
+            #expect(AgentReducer.reduce(&state, intent) == [.relaunch])
+
+            let effects = AgentReducer.reduce(&state, .relaunchDeferred)
+            let apply = AgentEffect.applySettings(config, keyboards: [], rules: InputRules(config: config, devices: []), force: false)
+            #expect(hasApply(effects, force: false))
+            #expect(effects == [apply, .renderMenu, .publish(state.status)])
+            #expect(state.profile == .paused)
+            #expect(AgentReducer.reduce(&state, .relaunchDeferred) == [apply, .renderMenu])
+        }
+    }
+
     @Test func menuBarValuesSurviveCrossingToTheLibrary() throws {
         let model = MenuBarModel(state: AgentState(config: KineticConfig()))
         let decodedModel = try JSONDecoder().decode(MenuBarModel.self, from: JSONEncoder().encode(model))
@@ -70,6 +90,43 @@ import Testing
         #expect(effects.contains(.publish(state.status)))
         let secondEffects = AgentReducer.reduce(&state, observed)
         #expect(secondEffects.isEmpty)
+    }
+
+    @Test func profilePublication() throws {
+        let mouse = DeviceInfo(kind: .mouse, vendorID: 1, productID: 2, name: "M", isApple: false, isBuiltIn: false)
+        var state = AgentState(config: KineticConfig())
+
+        func check(_ intent: AgentIntent, _ profile: MouseProfileUse) {
+            let effects = AgentReducer.reduce(&state, intent)
+            #expect(effects.contains(.publish(state.status)))
+            #expect(state.status.profile == profile)
+            #expect(MenuBarModel(state: state).profile == profile)
+        }
+        let tapUp = AgentIntent.statusObserved(accessibility: true, inputMonitoring: true, tapActive: true, fnLocked: false, secureInputOn: false)
+        check(.devicesChanged([mouse]), .unavailable)
+        check(tapUp, .shared)
+        var config = state.config
+        config.mice[mouse.key] = MouseProfile()
+        check(.configLoaded(config), .device(key: mouse.key, name: mouse.name))
+        config.hiddenDevices.insert(mouse.key)
+        check(.configLoaded(config), .noMouse)
+        config.hiddenDevices = []
+        config.mice[mouse.key] = nil
+        check(.configLoaded(config), .shared)
+        #expect(AgentReducer.reduce(&state, .menu(.togglePause)).last == .finishMenu)
+        check(.menuFinished(state.config), .paused)
+        #expect(AgentReducer.reduce(&state, .menu(.openProfile)).isEmpty)
+        _ = AgentReducer.reduce(&state, .menu(.togglePause))
+        check(.menuFinished(state.config), .shared)
+        check(.statusObserved(accessibility: true, inputMonitoring: true, tapActive: true, fnLocked: false, secureInputOn: true), .shared)
+        #expect(AgentReducer.reduce(&state, .menu(.openSettings)) == [.openSettings])
+        let command = try JSONDecoder().decode(MenuBarCommand.self, from: JSONEncoder().encode(MenuBarCommand.openProfile))
+        #expect(AgentReducer.reduce(&state, .menu(command)) == [.openProfile])
+        let model = MenuBarModel(state: state)
+        #expect(try JSONDecoder().decode(MenuBarModel.self, from: JSONEncoder().encode(model)) == model)
+        check(.devicesChanged([]), .noMouse)
+        check(.statusObserved(accessibility: true, inputMonitoring: true, tapActive: false, fnLocked: false, secureInputOn: false), .unavailable)
+        #expect(AgentReducer.reduce(&state, .configLoaded(config)).isEmpty)
     }
 
     @Test func wakeForcesAnApply() {

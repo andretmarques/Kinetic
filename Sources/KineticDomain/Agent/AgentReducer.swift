@@ -13,7 +13,7 @@ public struct AgentState: Equatable, Sendable {
     }
 
     public var status: AgentStatus {
-        AgentStatus(
+        var status = AgentStatus(
             eventTapActive: tapActive,
             accessibilityGranted: accessibilityGranted,
             inputMonitoringGranted: inputMonitoringGranted,
@@ -21,6 +21,13 @@ public struct AgentState: Equatable, Sendable {
             fnLocked: fnLocked,
             secureInputOn: secureInputOn
         )
+        status.profile = profile
+        return status
+    }
+
+    public var profile: MouseProfileUse {
+        guard tapActive else { return .unavailable }
+        return config.paused ? .paused : config.mouseProfileUse(devices: devices)
     }
 
     public var inputRules: InputRules {
@@ -42,6 +49,8 @@ public struct AgentState: Equatable, Sendable {
 public enum AgentIntent: Sendable {
     case started
     case configLoaded(KineticConfig)
+    case menuFinished(KineticConfig)
+    case relaunchDeferred
     case devicesChanged([DeviceInfo])
     case reapplyRequested
     case statusObserved(accessibility: Bool, inputMonitoring: Bool, tapActive: Bool, fnLocked: Bool, secureInputOn: Bool)
@@ -55,9 +64,11 @@ public enum AgentEffect: Equatable, Sendable {
     case scheduleReapply
     case publish(AgentStatus)
     case persist(ConfigEdit)
+    case finishMenu
     case renderMenu
     case requestPermission(Permission)
     case openSettings
+    case openProfile
     case relaunch
     case stop
     case quit
@@ -69,12 +80,16 @@ public enum AgentReducer: Reducer {
         case .started:
             return [apply(state, force: true), .renderMenu]
 
-        case let .configLoaded(config):
-            guard config != state.config else { return [] }
+        case let .configLoaded(config) where config == state.config:
+            return []
+
+        case let .configLoaded(config), let .menuFinished(config):
             let iconChanged = config.showMenuBarIcon != state.config.showMenuBarIcon
             state.config = config
             guard !iconChanged else { return [.relaunch] }
-            return [apply(state, force: false), .renderMenu]
+            fallthrough
+        case .relaunchDeferred:
+            return [apply(state, force: false), .renderMenu] + publishIfChanged(&state)
 
         case let .devicesChanged(devices):
             guard devices != state.devices else { return [] }
@@ -129,6 +144,8 @@ public enum AgentReducer: Reducer {
             return edit(&state, state.pointerMouseKeys.map { .setPointerSpeed(mouse: $0, speed) })
         case .openSettings:
             return [.openSettings]
+        case .openProfile:
+            return state.profile.key == nil ? [] : [.openProfile]
         case .quit:
             return [.quit]
         }
@@ -136,7 +153,7 @@ public enum AgentReducer: Reducer {
 
     private static func edit(_ state: inout AgentState, _ edits: [ConfigEdit]) -> [AgentEffect] {
         edits.forEach { $0.apply(to: &state.config) }
-        return edits.map(AgentEffect.persist) + [apply(state, force: false), .renderMenu]
+        return edits.map(AgentEffect.persist) + [.finishMenu]
     }
 
     /// The config doesn't keep the mode from before "off", but the curve only moves in Custom mode.
