@@ -309,7 +309,7 @@ import Testing
         #expect(service.rows == [aToB, f11])
     }
 
-    @Test func driftDoesNotReviveDisprovedClaim() throws {
+    @Test(arguments: [false, true]) func driftDoesNotReviveDisprovedClaim(disprovedOnSecondRead: Bool) throws {
         let service = Service(11, [aToB])
         let fixture = try Fixture([service])
         let mapper = fixture.mapper()
@@ -319,9 +319,10 @@ import Testing
 
         let replacement = Self.row(0x7_0000_0044, 0xC_0000_00E9)
         service.storage.withLock { state in
+            let first = state.rows
             let replaced = state.rows.map { $0 == f11 ? replacement : $0 }
             state.rows = replaced + [cToD]
-            state.reads = [.rows(replaced), .rows(state.rows)]
+            state.reads = [.rows(disprovedOnSecondRead ? first : replaced), .rows(state.rows)]
         }
         apply(mapper, config(), locked: true)
         mapper.drain()
@@ -369,6 +370,34 @@ import Testing
         restored.drain()
         fixture.mapper().restore()
         #expect(service.rows == [aToB, updatedF11])
+    }
+
+    @Test func mismatchedReadbackDoesNotReviveDisprovedClaim() throws {
+        let service = Service(11, [aToB])
+        let fixture = try Fixture([service])
+        let mapper = fixture.mapper()
+        var config = config()
+        apply(mapper, config)
+        mapper.drain()
+        let oldRows = service.rows
+        try #require(oldRows.contains(altToWin))
+        try #require(oldRows.contains(f11))
+
+        let updatedF11 = Self.row(0x7_0000_0044, 0xC_0000_00E2)
+        let readback = oldRows.filter { $0 != altToWin }.map { $0 == f11 ? updatedF11 : $0 }
+        service.storage.withLock { state in
+            state.nextWrite = .ignore
+            state.beforeWrite = { service.storage.withLock { $0.rows = readback } }
+        }
+        config.keyboard.fKeyOverrides["11"] = .mute
+        apply(mapper, config)
+        mapper.drain()
+        try #require(service.attempts.count == 2)
+        try #require(service.rows == readback)
+
+        service.storage.withLock { $0.rows.append(altToWin) }
+        fixture.mapper().restore()
+        #expect(service.rows == [aToB, updatedF11, altToWin])
     }
 
     @Test func failedJournalRollbackPreservesIdenticalForeignMapping() throws {

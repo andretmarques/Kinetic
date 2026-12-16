@@ -81,7 +81,7 @@ public final class KeyMapper: Sendable {
             guard previous != nil || !wanted.isEmpty,
                   let rows = Self.snapshot(service), service.identity() == identity else { continue }
             let owned = rows.filter { previous?.owned.contains($0) == true }
-            let pending = rows.filter { previous?.pending.contains($0) == true }
+            var pending = rows.filter { previous?.pending.contains($0) == true }
             let foreign = rows.filter { !owned.contains($0) }
             let occupied = Set(foreign.compactMap { $0[Self.source] })
             let additions = wanted.filter { !occupied.contains($0.source) }
@@ -92,11 +92,19 @@ public final class KeyMapper: Sendable {
                 let staged = additions.filter { !owned.contains($0) }
                 state.claims[key] = Claim(owned: owned, pending: pending + staged)
                 try ConfigRepository.writeAtomically(state, to: journal)
-                if Self.snapshot(service) == rows, service.identity() == identity, service.write(target) {
-                    // An unverified write leaves the staged journal intact.
-                    guard let result = Self.snapshot(service), service.identity() == identity,
-                          Set(result) == Set(target) else { continue }
-                    confirmed = additions
+                if let latest = Self.snapshot(service), service.identity() == identity {
+                    if latest != rows {
+                        confirmed = owned.filter { latest.contains($0) }
+                    } else if service.write(target) {
+                        // Keep the staged journal when readback cannot verify the service's state.
+                        guard let result = Self.snapshot(service), service.identity() == identity else { continue }
+                        if Set(result) == Set(target) {
+                            confirmed = additions
+                        } else {
+                            confirmed = owned.filter { result.contains($0) }
+                            pending += staged
+                        }
+                    }
                 }
             }
             // Matching pending rows may have come from another writer.
