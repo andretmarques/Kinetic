@@ -58,6 +58,11 @@ case "$*" in
         ;;
     'api repos/fixture/Kinetic/releases/'*)
         id=${2##*/}
+        if [[ -e "$FIXTURE/fail-next-list" ]]; then
+            mv "$FIXTURE/fail-next-list" "$FIXTURE/api-error"
+        elif [[ -f "$FIXTURE/during-read.json" ]]; then
+            mv "$FIXTURE/during-read.json" "$FIXTURE/releases.json"
+        fi
         jq -ce --argjson id "$id" 'add[] | select(.id == $id)' "$FIXTURE/releases.json"
         ;;
     'api --method PATCH repos/fixture/Kinetic/releases/'*' -F draft=false')
@@ -402,6 +407,12 @@ publish() (
     release_json alpha-2.1 "$newer" 43 false >"$fixture/newer.json"
     jq -s 'map([.])' "$fixture/candidate.json" "$fixture/newer.json" >"$fixture/releases.json"
     reject 'newer or divergent' Scripts/release.sh --publish "$tag"
+    mv "$fixture/releases.json" "$fixture/during-read.json"
+    jq '[ [.] ]' "$fixture/candidate.json" >"$fixture/releases.json"
+    touch "$fixture/fail-next-list"
+    reject 'Could not recheck published releases' Scripts/release.sh --publish "$tag"
+    rm "$fixture/api-error"
+    reject 'Published releases changed' Scripts/release.sh --publish "$tag"
     [[ $(git ls-remote --heads origin refs/heads/main | cut -f1) == "$main" ]] ||
         fail "fixture requires the newer release to be pending promotion"
     if grep -q '^api --method PATCH ' "$fixture/gh.log"; then

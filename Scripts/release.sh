@@ -127,8 +127,12 @@ require_release_order() {
     done <<<"$managed"
 }
 
+published_ids() {
+    jq -ce 'map(select(.draft == false) | [.id, .tag_name]) | unique'
+}
+
 publish() {
-    local tag="$1" user releases release id sha current_sha
+    local tag="$1" user releases release id sha current_sha published current
     version_for_tag "$tag" >/dev/null
     use_origin_repo
     user=$(gh api user)
@@ -149,6 +153,9 @@ publish() {
     current_sha=$(remote_tag "$tag")
     [[ "$current_sha" == "$sha" ]] && Scripts/draft-release.sh verify-asset "$sha" <<<"$release" >/dev/null ||
         fail "The draft DMG or tag changed before publication."
+    published=$(published_ids <<<"$releases")
+    current=$(release_list | published_ids) || fail "Could not recheck published releases."
+    [[ "$current" == "$published" ]] || fail "Published releases changed. Check release order and try again."
     gh api --method PATCH "repos/$GH_REPO/releases/$id" -F draft=false >/dev/null
     echo "Published $tag. Follow main promotion with: gh run list --workflow promote-release.yml"
 }
