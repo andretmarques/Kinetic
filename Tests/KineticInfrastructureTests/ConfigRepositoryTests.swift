@@ -277,6 +277,40 @@ import Testing
         #expect(!FileManager.default.fileExists(atPath: settings.directory.appendingPathComponent("config.json").path))
     }
 
+    @Test(arguments: [false, true]) func legacySavedConfigAuthorizesProfileNavigation(fromMenu: Bool) throws {
+        let agent = makeRepository()
+        let settings = ConfigRepository(directory: agent.directory, profileAgentPIDs: { [42] })
+        let bundle = agent.directory.appendingPathComponent("Kinetic.app")
+        let configURL = agent.directory.appendingPathComponent("config.json")
+        let mouse = DeviceInfo(kind: .mouse, vendorID: 1, productID: 2, name: "A", isApple: false, isBuiltIn: false)
+        let writer = UUID()
+        let nonce = UUID()
+        let request: ProfileOpen?
+        if fromMenu {
+            let click = try agent.beginProfile(for: bundle, writer: writer, now: 1)
+            #expect(try agent.markReady(click, now: 1))
+            let ready = try #require(settings.readyProfile(for: bundle, now: 1))
+            request = ready
+        } else {
+            request = nil
+        }
+
+        var status = AgentStatus(eventTapActive: true, devices: [mouse])
+        status.profile = .shared
+        status.writer = writer
+        status.writerPID = 42
+        status.requestID = nonce
+        try agent.saveStatus(status)
+        try Data(#"{"onboardingDone":true,"mice":{"*":{}}}"#.utf8).write(to: configURL)
+        var saved = KineticConfig()
+        saved.onboardingDone = true
+        #expect(agent.loadConfig() == saved)
+        let (config, confirmed) = try #require(try settings.takeProfile(request, for: bundle, nonce: nonce, deadline: 2, now: 1))
+        #expect(config == saved)
+        #expect(confirmed.confirmedProfile(config: config).key == KineticConfig.allMiceKey)
+        #expect(settings.readyProfile(for: bundle, now: 1) == nil)
+    }
+
     @Test func quarantinedConfigCannotAuthorizeProfileNavigation() throws {
         let agent = makeRepository()
         let settings = ConfigRepository(directory: agent.directory, profileAgentPIDs: { [42] })
@@ -407,6 +441,17 @@ import Testing
         }
         #expect(throws: ConfigImportError.self) {
             try settings.takeProfile(nil, for: bundle, nonce: nonce, deadline: 2, now: 1)
+        }
+        for invalid in ["[]", #"{"mice":[]}"#, #"{"mice":{},"version":null}"#,
+                        #"{"mice":{},"version":true}"#, #"{"mice":{},"version":"1"}"#,
+                        #"{"mice":{},"version":1.5}"#, #"{"mice":{},"version":0}"#,
+                        #"{"mice":{},"version":99}"#] {
+            try Data(invalid.utf8).write(to: configURL)
+            for request in [nil, ready] {
+                #expect(throws: (any Error).self) {
+                    try settings.takeProfile(request, for: bundle, nonce: nonce, deadline: 2, now: 1)
+                }
+            }
         }
         try FileManager.default.removeItem(at: configURL)
         try FileManager.default.createDirectory(at: configURL, withIntermediateDirectories: false)

@@ -1,3 +1,4 @@
+import CoreFoundation
 import Darwin
 import Foundation
 import KineticDomain
@@ -53,7 +54,7 @@ public struct ConfigRepository: Sendable {
 
     private func readConfig() throws -> KineticConfig {
         guard let data = try? Data(contentsOf: configURL) else { return KineticConfig() }
-        return try JSONDecoder().decode(KineticConfig.self, from: data)
+        return try Self.decodeSavedConfig(from: data)
     }
 
     private func loadConfigLocked() -> KineticConfig {
@@ -146,7 +147,7 @@ public struct ConfigRepository: Sendable {
             }
             let config: KineticConfig
             do {
-                config = try Self.importConfig(from: Data(contentsOf: configURL))
+                config = try Self.decodeProfileConfig(from: Data(contentsOf: configURL))
             } catch CocoaError.fileReadNoSuchFile {
                 var backup = stat()
                 guard lstat(backupURL.path, &backup) == -1, errno == ENOENT else { return nil }
@@ -191,6 +192,23 @@ public struct ConfigRepository: Sendable {
         }
         try FileHandle(fileDescriptor: descriptor, closeOnDealloc: false).write(contentsOf: Self.encoder.encode(value))
         guard rename(path, destination.path) == 0 else { throw CocoaError(.fileWriteUnknown) }
+    }
+
+    private static func decodeSavedConfig(from data: Data) throws -> KineticConfig {
+        try JSONDecoder().decode(KineticConfig.self, from: data)
+    }
+
+    private static func decodeProfileConfig(from data: Data) throws -> KineticConfig {
+        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              root["mice"] is [String: Any] else { throw ConfigImportError.notKineticSettings }
+
+        // Saved configs can omit the version. An explicit invalid version must not default.
+        if let rawVersion = root["version"] {
+            guard let number = rawVersion as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+                  let version = number as? Int, version >= 1 else { throw ConfigImportError.notKineticSettings }
+            guard version <= KineticConfig().version else { throw ConfigImportError.newerVersion(version) }
+        }
+        return try decodeSavedConfig(from: data)
     }
 
     public static func exportData(_ config: KineticConfig) throws -> Data {
