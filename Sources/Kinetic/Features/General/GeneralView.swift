@@ -1,9 +1,15 @@
 import KineticDomain
+import KineticInfrastructure
 import SwiftUI
 
 struct GeneralView: View {
+    private enum UpdateState {
+        case idle, checking, current, available(UpdateCheck.Release), failed
+    }
+
     @Environment(SettingsStore.self) private var store
     @State private var isConfirmingReset = false
+    @State private var updateState = UpdateState.idle
 
     var body: some View {
         Form {
@@ -11,9 +17,17 @@ struct GeneralView: View {
             permissionsSection
             devicesSection
             settingsFileSection
+            updatesSection
         }
         .formStyle(.grouped)
         .navigationTitle("General")
+        .task(id: isChecking) { [isChecking] in
+            guard isChecking, !Task.isCancelled else { return }
+            await checkForUpdates()
+        }
+        .onDisappear {
+            if isChecking { updateState = .idle }
+        }
         .confirmationDialog("Reset all Kinetic settings?", isPresented: $isConfirmingReset) {
             Button("Reset", role: .destructive) {
                 store.send(.resetToDefaults)
@@ -120,6 +134,58 @@ struct GeneralView: View {
             Button("Show setup again") {
                 store.send(.presentOnboarding)
             }
+        }
+    }
+
+    private var installedVersion: String {
+        guard let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
+              !version.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else { return "Unknown" }
+        return version
+    }
+
+    private var isChecking: Bool {
+        if case .checking = updateState { return true }
+        return false
+    }
+
+    private var updatesSection: some View {
+        Section("Updates") {
+            LabeledContent("Installed version", value: installedVersion)
+            Button("Check for Updates") {
+                guard !isChecking else { return }
+                updateState = .checking
+            }
+            .disabled(isChecking)
+
+            switch updateState {
+            case .idle:
+                EmptyView()
+            case .checking:
+                Text("Checking…")
+                    .foregroundStyle(.secondary)
+            case .current:
+                Text("Kinetic is up to date.")
+                    .foregroundStyle(.secondary)
+            case .available(let release):
+                Text("Kinetic \(release.tag) is available.")
+                    .foregroundStyle(.secondary)
+                Link("View Release on GitHub", destination: release.url)
+            case .failed:
+                Text("Couldn’t check for updates. Try again.")
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func checkForUpdates() async {
+        do {
+            let release = try await UpdateCheck().check(installed: installedVersion)
+            guard !Task.isCancelled, isChecking else { return }
+            updateState = release.map(UpdateState.available) ?? .current
+        } catch {
+            guard !Task.isCancelled, isChecking else { return }
+            updateState = .failed
         }
     }
 }
