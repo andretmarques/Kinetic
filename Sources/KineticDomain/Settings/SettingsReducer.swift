@@ -47,6 +47,8 @@ public struct AgentRecovery: Equatable, Sendable {
 
 public struct SettingsState: Equatable, Sendable {
     public var config: KineticConfig
+    public var history: HistoryControls
+    public var configAvailable: Bool
     public var status: AgentStatus
     public var agentRunning = false
     public var section: SettingsSection? = .pointer
@@ -64,10 +66,14 @@ public struct SettingsState: Equatable, Sendable {
     public var detectedButtons: Set<Int> = []
     public var shortcutNames: [String] = []
 
-    public init(config: KineticConfig, status: AgentStatus) {
+    public init(config: KineticConfig, status: AgentStatus, history: HistoryControls = .init(), configAvailable: Bool = true) {
         self.config = config
+        self.history = history
+        self.configAvailable = configAvailable
         self.status = status
     }
+
+    public var snapshot: ConfigSnapshot { ConfigSnapshot(config: config, history: history) }
 
     public func confirmedProfile(from status: AgentStatus) -> MouseProfileUse {
         agentRunning ? status.confirmedProfile(config: config) : .unavailable
@@ -141,7 +147,8 @@ public struct SettingsState: Equatable, Sendable {
 public enum SettingsIntent: Sendable {
     case started
     case edit(ConfigEdit)
-    case configLoaded(KineticConfig)
+    case configLoaded(KineticConfig, history: HistoryControls = .init())
+    case committed(ConfigSnapshot, replaced: Bool)
     case statusLoaded(AgentStatus, live: Bool = false)
     case agentObserved(isRunning: Bool, registration: AgentRegistration, now: TimeInterval = ProcessInfo.processInfo.systemUptime)
     case agentQuitByUser
@@ -173,8 +180,9 @@ public enum SettingsIntent: Sendable {
 
     case exportSettings
     case importSettings
-    case imported(KineticConfig)
-    case resetToDefaults
+    case imported(KineticConfig, expected: ConfigSnapshot)
+    case resetToDefaults(expected: ConfigSnapshot)
+    case restore(RecoveryAction)
     case failed(String)
     case registrationFailed(String)
     case alertDismissed
@@ -187,6 +195,7 @@ public enum SettingsEffect: Equatable, Sendable {
     case startObserving
     case ensureAgentRunning
     case persist(ConfigEdit)
+    case commit(ConfigChange)
     case setRegistered(Bool)
     case restartAgent
     case repairAgent(mayRelaunch: Bool, mayRegister: Bool)
@@ -211,9 +220,15 @@ public enum SettingsReducer: Reducer {
             return [.startObserving, .loadShortcutNames] + (state.config.agentEnabled ? [.ensureAgentRunning] : [])
 
         case let .edit(edit):
-            return apply(edit, to: &state)
+            return [.persist(edit)]
 
-        case let .configLoaded(config):
+        case let .committed(snapshot, replaced):
+            if replaced { state.selectedMouseKey = KineticConfig.allMiceKey }
+            return reduce(&state, .configLoaded(snapshot.config, history: snapshot.history))
+
+        case let .configLoaded(config, history):
+            state.configAvailable = true
+            state.history = history
             guard config != state.config else { return [] }
             state.config = config
             invalidateProfileIfChanged(&state)
@@ -321,11 +336,11 @@ public enum SettingsReducer: Reducer {
             state.isOnboardingPresented = false
             state.askedPermissions = []
             // Choices only count on first run, so "Show setup again" can't overwrite later changes.
-            return apply(.completeOnboarding(state.config.onboardingDone ? nil : choices), to: &state)
+            return [.persist(.completeOnboarding(state.config.onboardingDone ? nil : choices))]
 
         case let .setAgentEnabled(isEnabled):
             state.recovery.wasQuitByUser = false
-            return apply(.setAgentEnabled(isEnabled), to: &state) + [.setRegistered(isEnabled)]
+            return [.setRegistered(isEnabled)]
 
         case .restartAgent:
             guard state.registration == .enabled else {
@@ -361,15 +376,14 @@ public enum SettingsReducer: Reducer {
         case .importSettings:
             return [.importSettings]
 
-        case let .imported(config):
-            var imported = config
-            imported.onboardingDone = true
-            imported.agentEnabled = state.config.agentEnabled // this Mac's login item, not part of the file
-            state.selectedMouseKey = KineticConfig.allMiceKey
-            return apply(.replaceAll(imported), to: &state)
+        case let .imported(config, expected):
+            return [.commit(.replace(config, kind: .importSettings, expected: expected))]
 
-        case .resetToDefaults:
-            return reduce(&state, .imported(KineticConfig()))
+        case let .resetToDefaults(expected):
+            return [.commit(.replace(KineticConfig(), kind: .reset, expected: expected))]
+
+        case let .restore(action):
+            return [.commit(.restore(action))]
 
         case let .failed(message):
             state.alertMessage = message
@@ -377,10 +391,10 @@ public enum SettingsReducer: Reducer {
 
         case let .registrationFailed(message):
             state.alertMessage = message
-            // The switch follows the login item the handler just read; apply, not reduce, so no .setRegistered goes out.
+            // The switch follows the login item the handler just read without attempting registration again.
             let isRegistered = state.registration == .enabled || state.registration == .requiresApproval
             guard isRegistered != state.config.agentEnabled else { return [] }
-            return apply(.setAgentEnabled(isRegistered), to: &state)
+            return [.persist(.setAgentEnabled(isRegistered))]
 
         case .alertDismissed:
             state.alertMessage = nil
@@ -390,13 +404,6 @@ public enum SettingsReducer: Reducer {
             state.shortcutNames = names
             return []
         }
-    }
-
-    private static func apply(_ edit: ConfigEdit, to state: inout SettingsState) -> [SettingsEffect] {
-        edit.apply(to: &state.config)
-        invalidateProfileIfChanged(&state)
-        reconcileSelection(&state)
-        return [.persist(edit)]
     }
 
     private static func discardNavigation(_ state: inout SettingsState, now: TimeInterval) -> [SettingsEffect] {

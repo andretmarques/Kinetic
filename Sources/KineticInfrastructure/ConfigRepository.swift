@@ -48,38 +48,131 @@ public struct ConfigRepository: Sendable {
     }
 
     public func loadConfig() -> KineticConfig {
-        if let config = try? readConfig() { return config }
-        return (try? withExclusiveLock(loadConfigLocked)) ?? KineticConfig()
+        (try? loadSnapshot().config) ?? KineticConfig()
     }
 
-    private func readConfig() throws -> KineticConfig {
-        guard let data = try? Data(contentsOf: configURL) else { return KineticConfig() }
-        return try Self.decodeSavedConfig(from: data)
-    }
-
-    private func committedConfig(_ decode: (Data) throws -> KineticConfig) throws -> KineticConfig? {
+    public func loadSnapshot() throws -> ConfigSnapshot {
         do {
-            return try decode(Data(contentsOf: configURL))
-        } catch CocoaError.fileReadNoSuchFile {
-            var backup = stat()
-            guard lstat(backupURL.path, &backup) == -1, errno == ENOENT else { return nil }
-            return KineticConfig()
+            return try readDocument().snapshot
+        } catch is DecodingError {
+            return try withExclusiveLock { try readDocumentLocked().snapshot }
         }
     }
 
-    private func loadConfigLocked() -> KineticConfig {
-        if let config = try? readConfig() { return config }
-        rename(configURL.path, backupURL.path)
-        return KineticConfig()
+    private func readDocument() throws -> Document {
+        let data: Data
+        do {
+            data = try Data(contentsOf: configURL)
+        } catch CocoaError.fileReadNoSuchFile {
+            return Document(config: KineticConfig())
+        }
+        return try Self.decodeDocument(data)
+    }
+
+    private func committedConfig<T>(_ decode: (Data) throws -> T, missing: T) throws -> T? {
+        let data: Data
+        do {
+            data = try Data(contentsOf: configURL)
+        } catch CocoaError.fileReadNoSuchFile {
+            var backup = stat()
+            guard lstat(backupURL.path, &backup) == -1, errno == ENOENT else { return nil }
+            return missing
+        }
+        return try decode(data)
+    }
+
+    private func readDocumentLocked() throws -> Document {
+        do {
+            return try readDocument()
+        } catch is DecodingError {
+            guard rename(configURL.path, backupURL.path) == 0 else { throw CocoaError(.fileWriteUnknown) }
+            return Document(config: KineticConfig())
+        }
     }
 
     @discardableResult
     public func update(_ edit: ConfigEdit) throws -> KineticConfig {
+        try commit(.edit(edit)).snapshot.config
+    }
+
+    public func commit(_ change: ConfigChange) throws -> (snapshot: ConfigSnapshot, changed: Bool) {
         try withExclusiveLock {
-            var config = loadConfigLocked()
-            edit.apply(to: &config)
-            try Self.encoder.encode(config).write(to: configURL, options: .atomic)
-            return config
+            var document = try readDocumentLocked()
+            let prior = document.config
+            var config = prior
+            var kind = RecoveryKind.edit
+            var recordsUndo = true
+            var rotatesRevision = true
+            var consumesRecovery = false
+
+            switch change {
+            case let .edit(edit):
+                switch edit {
+                case .setAgentEnabled:
+                    recordsUndo = false
+                    rotatesRevision = false
+                case .completeOnboarding:
+                    recordsUndo = false
+                    if prior.onboardingDone { return (document.snapshot, false) }
+                    document.recovery = History()
+                default: break
+                }
+                edit.apply(to: &config)
+            case let .menu(edits):
+                for edit in edits {
+                    switch edit {
+                    case .setPaused, .setReverseVertical, .setAcceleration, .setFKeyMode, .setPointerSpeed:
+                        edit.apply(to: &config)
+                    default:
+                        throw CocoaError(.fileWriteUnknown)
+                    }
+                }
+            case let .replace(replacement, replacementKind, expected):
+                guard replacementKind != .edit else { throw CocoaError(.fileWriteUnknown) }
+                var presented = expected.config
+                presented.agentEnabled = prior.agentEnabled
+                guard expected.history.revision == document.revision, presented == prior else {
+                    throw RecoveryError.stale
+                }
+                config = replacement
+                config.agentEnabled = prior.agentEnabled
+                config.onboardingDone = true
+                kind = replacementKind
+            case let .restore(action):
+                let controls = document.snapshot.history
+                let slot: Slot
+                if action == controls.checkpoint, let checkpoint = document.recovery.checkpoint {
+                    slot = checkpoint
+                    document.recovery = History()
+                } else if action == controls.undo, let undo = document.recovery.edit {
+                    slot = undo
+                    document.recovery.edit = nil
+                    document.recovery.undo = nil
+                } else {
+                    throw RecoveryError.stale
+                }
+                config = slot.config
+                config.agentEnabled = prior.agentEnabled
+                config.onboardingDone = prior.onboardingDone || config.onboardingDone
+                recordsUndo = false
+                consumesRecovery = true
+            }
+
+            guard config != prior || consumesRecovery else { return (document.snapshot, false) }
+            if recordsUndo {
+                let slot = Slot(id: UUID(), kind: kind, config: prior)
+                document.recovery.undo = slot.id
+                if kind == .edit {
+                    document.recovery.edit = slot
+                } else {
+                    document.recovery.edit = nil
+                    document.recovery.checkpoint = slot
+                }
+            }
+            document.config = config
+            if rotatesRevision || document.revision == nil { document.revision = UUID() }
+            try writeAtomically(document, to: configURL)
+            return (document.snapshot, true)
         }
     }
 
@@ -101,7 +194,7 @@ public struct ConfigRepository: Sendable {
     public func retireStatus(_ status: AgentStatus, forMenuBarIcon target: Bool) throws -> Bool {
         try withExclusiveLock {
             guard status.requestID == nil, status.writer == nil, status.writerPID == nil,
-                  try committedConfig(Self.decodeSavedConfig)?.showMenuBarIcon == target else { return false }
+                  try committedConfig(Self.decodeSavedConfig, missing: KineticConfig())?.showMenuBarIcon == target else { return false }
             try writeAtomically(status, to: statusURL)
             return true
         }
@@ -155,7 +248,7 @@ public struct ConfigRepository: Sendable {
     public func takeProfile(
         _ request: ProfileOpen?, for bundle: URL, nonce: UUID, deadline: TimeInterval,
         now: @autoclosure () -> TimeInterval
-    ) throws -> (KineticConfig, AgentStatus)? {
+    ) throws -> (ConfigSnapshot, AgentStatus)? {
         try withExclusiveLock {
             let time = now()
             guard time < deadline else { return nil }
@@ -165,14 +258,14 @@ public struct ConfigRepository: Sendable {
                 guard request.ready, request.isCurrent(at: time), request == (try loadProfile(for: bundle)),
                       request.writer == status.writer else { return nil }
             }
-            guard let config = try committedConfig(Self.decodeProfileConfig) else { return nil }
-            guard status.confirmedProfile(config: config).key != nil, hasLiveProfileWriter(status) else { return nil }
+            guard let snapshot = try committedConfig(Self.decodeProfileSnapshot, missing: ConfigSnapshot()) else { return nil }
+            guard status.confirmedProfile(config: snapshot.config).key != nil, hasLiveProfileWriter(status) else { return nil }
             let finished = now()
             guard finished < deadline else { return nil }
             if let request {
                 guard request.isCurrent(at: finished), try removeProfile() else { return nil }
             }
-            return (config, status)
+            return (snapshot, status)
         }
     }
 
@@ -222,6 +315,98 @@ public struct ConfigRepository: Sendable {
             guard version <= KineticConfig().version else { throw ConfigImportError.newerVersion(version) }
         }
         return try decodeSavedConfig(from: data)
+    }
+
+    private static func decodeProfileSnapshot(from data: Data) throws -> ConfigSnapshot {
+        try decodeDocument(data, config: decodeProfileConfig(from: data)).snapshot
+    }
+
+    private struct Slot: Codable {
+        let id: UUID
+        let kind: RecoveryKind
+        let config: KineticConfig
+    }
+
+    private struct History: Codable {
+        var version = 1
+        var undo: UUID?
+        var edit: Slot?
+        var checkpoint: Slot?
+    }
+
+    private struct Document: Encodable {
+        enum CodingKeys: String, CodingKey {
+            case revision = "_revision"
+            case recovery = "_recovery"
+        }
+
+        var config: KineticConfig
+        var revision: UUID?
+        var recovery = History()
+
+        var snapshot: ConfigSnapshot {
+            func action(for slot: Slot?) -> RecoveryAction? {
+                guard let revision, let slot else { return nil }
+                return RecoveryAction(slot: slot.id, revision: revision, kind: slot.kind)
+            }
+            let undo = recovery.undo == nil ? nil : action(for: recovery.edit ?? recovery.checkpoint)
+            return ConfigSnapshot(config: config, history: HistoryControls(
+                revision: revision, undo: undo, checkpoint: action(for: recovery.checkpoint)
+            ))
+        }
+
+        func encode(to encoder: Encoder) throws {
+            try config.encode(to: encoder)
+            var metadata = encoder.container(keyedBy: CodingKeys.self)
+            try metadata.encodeIfPresent(revision, forKey: .revision)
+            if recovery.undo != nil || recovery.checkpoint != nil {
+                try metadata.encode(recovery, forKey: .recovery)
+            }
+        }
+    }
+
+    private static func decodeDocument(_ data: Data, config: KineticConfig? = nil) throws -> Document {
+        var document = Document(config: try config ?? decodeSavedConfig(from: data))
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let revision = root[Document.CodingKeys.revision.rawValue] as? String,
+              let id = UUID(uuidString: revision) else { return document }
+        document.revision = id
+        if let raw = root[Document.CodingKeys.recovery.rawValue] as? [String: Any],
+           let history = try? decodeHistory(raw) {
+            document.recovery = history
+        }
+        return document
+    }
+
+    private static func decodeHistory(_ raw: [String: Any]) throws -> History? {
+        let data = try JSONSerialization.data(withJSONObject: raw)
+        let history = try JSONDecoder().decode(History.self, from: data)
+        guard history.version == 1 else { return nil }
+        if let edit = history.edit {
+            guard edit.kind == .edit, edit.id == history.undo, edit.id != history.checkpoint?.id,
+                  try canonicalConfig(edit.config, matches: raw["edit"]) else { return nil }
+        } else if let undo = history.undo, undo != history.checkpoint?.id {
+            return nil
+        }
+        if let checkpoint = history.checkpoint {
+            guard checkpoint.kind != .edit, try canonicalConfig(checkpoint.config, matches: raw["checkpoint"])
+            else { return nil }
+        }
+        return history
+    }
+
+    private static func canonicalConfig(_ config: KineticConfig, matches rawSlot: Any?) throws -> Bool {
+        guard config.version == 1, let slot = rawSlot as? [String: Any],
+              var saved = slot["config"] as? [String: Any],
+              let hiddenDevices = saved["hiddenDevices"] as? [String],
+              var canonical = try JSONSerialization.jsonObject(with: encoder.encode(config)) as? [String: Any]
+        else { return false }
+
+        saved["hiddenDevices"] = hiddenDevices.sorted()
+        canonical["hiddenDevices"] = config.hiddenDevices.sorted()
+        // JSON bytes distinguish booleans from integers, unlike NSNumber equality.
+        return try JSONSerialization.data(withJSONObject: saved, options: .sortedKeys)
+            == JSONSerialization.data(withJSONObject: canonical, options: .sortedKeys)
     }
 
     public static func exportData(_ config: KineticConfig) throws -> Data {

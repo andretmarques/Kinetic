@@ -125,9 +125,11 @@ Click any key in the grid to give it a different action. F-key settings apply to
 
 - **Keep Kinetic on** starts it at login.
 - **Pause all changes** puts everything back to macOS's behaviour until you turn it off.
-- **Show menu bar icon** adds a panel with quick switches for Kinetic, reverse scroll, acceleration and F-keys, plus a pointer speed slider. **Open active profile** in the panel opens Settings to that profile in **Scrolling**. The **Settings** tile opens the window as usual. Turn the icon off to use the least memory.
+- **Show menu bar icon** adds a panel with quick switches for Kinetic, reverse scroll, acceleration and F-keys, plus a pointer speed slider. **Open active profile** in the panel opens Settings to that profile in **Scrolling**. The **Settings** tile opens the window as usual. The panel shares **Undo** and the import or reset checkpoint with Settings. Turn the icon off to use the least memory.
 - **Devices** lists what's connected. Some keyboards, mice and wireless receivers report themselves as both, so turn off whichever one yours isn't.
-- **Export** and **Import** move your settings to another Mac, **Reset to Defaults** clears them, and **Show setup again** reruns the setup.
+- **Undo** in the toolbar reverses the latest saved edit once, even after reopening Settings. Each slider release counts as one edit. Undo leaves the login item, permissions and actions already performed alone.
+- **Export** and **Import** move settings between Macs. Recovery history stays on this Mac. **Reset to Defaults** clears profiles and mappings. **Restore before Import** or **Restore before Reset** brings back the setup before the latest changed import or reset, replacing edits made since then. Undo immediately after an import or reset also consumes its checkpoint.
+- **Show setup again** reruns the setup.
 
 ## Run it locally
 

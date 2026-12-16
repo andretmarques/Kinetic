@@ -14,6 +14,16 @@ import Testing
         }
     }
 
+    private func completeMenu(_ effects: [AgentEffect], in state: inout AgentState) -> [AgentEffect] {
+        guard effects.count == 1, case let .persist(.menu(edits)) = effects[0] else {
+            Issue.record("Expected one menu commit")
+            return []
+        }
+        var config = state.config
+        edits.forEach { $0.apply(to: &config) }
+        return AgentReducer.reduce(&state, .menuFinished(config))
+    }
+
     @Test func startupForcesAFullApply() {
         var state = AgentState(config: KineticConfig())
         let effects = AgentReducer.reduce(&state, .started)
@@ -58,13 +68,39 @@ import Testing
     }
 
     @Test func menuBarValuesSurviveCrossingToTheLibrary() throws {
-        let model = MenuBarModel(state: AgentState(config: KineticConfig()))
+        let revision = UUID()
+        let undo = RecoveryAction(slot: UUID(), revision: revision, kind: .edit)
+        let checkpoint = RecoveryAction(slot: UUID(), revision: revision, kind: .importSettings)
+        let history = HistoryControls(revision: revision, undo: undo, checkpoint: checkpoint)
+        var state = AgentState(config: KineticConfig(), history: history)
+        state.menuError = "Settings changed. Try again."
+        let model = MenuBarModel(state: state)
         let decodedModel = try JSONDecoder().decode(MenuBarModel.self, from: JSONEncoder().encode(model))
         #expect(decodedModel == model)
 
-        let command = MenuBarCommand.setPointerSpeed(7)
-        let decodedCommand = try JSONDecoder().decode(MenuBarCommand.self, from: JSONEncoder().encode(command))
-        #expect(decodedCommand == command)
+        for command in [MenuBarCommand.setPointerSpeed(7), .restore(undo), .restore(checkpoint)] {
+            let decodedCommand = try JSONDecoder().decode(MenuBarCommand.self, from: JSONEncoder().encode(command))
+            #expect(decodedCommand == command)
+        }
+    }
+
+    @Test func recoveryRefreshAndFailedReread() {
+        var state = AgentState(config: KineticConfig())
+        let revision = UUID()
+        let action = RecoveryAction(slot: UUID(), revision: revision, kind: .reset)
+        let history = HistoryControls(revision: revision, undo: action, checkpoint: action)
+        let saved = state.config
+        #expect(AgentReducer.reduce(&state, .configLoaded(saved, history: history)) == [.renderMenu])
+        #expect(AgentReducer.reduce(&state, .menu(.restore(action))) == [.persist(.restore(action))])
+        _ = AgentReducer.reduce(&state, .menuFinished(saved, history: history, error: "Settings changed. Try again."))
+        #expect(state.config == saved && state.history == history)
+        #expect(MenuBarModel(state: state).menuError == "Settings changed. Try again.")
+        _ = AgentReducer.reduce(&state, .menuFinished(saved, history: history, error: "Couldn’t save. Try again."))
+        #expect(state.config == saved && state.history == history)
+        #expect(MenuBarModel(state: state).menuError == "Couldn’t save. Try again.")
+        _ = AgentReducer.reduce(&state, .menuFinished(saved, history: .init(revision: UUID())))
+        #expect(MenuBarModel(state: state).menuError == nil)
+        #expect(state.history.undo == nil)
     }
 
     @Test func newDevicesApplyPublishAndScheduleARetry() {
@@ -113,11 +149,15 @@ import Testing
         config.hiddenDevices = []
         config.mice[mouse.key] = nil
         check(.configLoaded(config), .shared)
-        #expect(AgentReducer.reduce(&state, .menu(.togglePause)).last == .finishMenu)
-        check(.menuFinished(state.config), .paused)
+        let pause = AgentReducer.reduce(&state, .menu(.togglePause))
+        #expect(pause == [.persist(.menu([.setPaused(true)]))])
+        config.paused = true
+        check(.menuFinished(config), .paused)
         #expect(AgentReducer.reduce(&state, .menu(.openProfile)).isEmpty)
-        _ = AgentReducer.reduce(&state, .menu(.togglePause))
-        check(.menuFinished(state.config), .shared)
+        let resume = AgentReducer.reduce(&state, .menu(.togglePause))
+        #expect(resume == [.persist(.menu([.setPaused(false)]))])
+        config.paused = false
+        check(.menuFinished(config), .shared)
         check(.statusObserved(accessibility: true, inputMonitoring: true, tapActive: true, fnLocked: false, secureInputOn: true), .shared)
         #expect(AgentReducer.reduce(&state, .menu(.openSettings)) == [.openSettings])
         let command = try JSONDecoder().decode(MenuBarCommand.self, from: JSONEncoder().encode(MenuBarCommand.openProfile))
@@ -138,8 +178,10 @@ import Testing
     @Test func menuEditsChangeStateAndArePersisted() {
         var state = AgentState(config: KineticConfig())
         let effects = AgentReducer.reduce(&state, .menu(.togglePause))
+        #expect(!state.config.paused)
+        #expect(effects == [.persist(.menu([.setPaused(true)]))])
+        _ = completeMenu(effects, in: &state)
         #expect(state.config.paused)
-        #expect(effects.contains(.persist(.setPaused(true))))
     }
 
     @Test func removedAppStopsTheAgentWithoutCountingAsAUserQuit() {
@@ -153,7 +195,8 @@ import Testing
         config.mice[mouse.key] = MouseProfile()
         var state = AgentState(config: config)
         _ = AgentReducer.reduce(&state, .devicesChanged([mouse]))
-        _ = AgentReducer.reduce(&state, .menu(.setPointerSpeed(4)))
+        let effects = AgentReducer.reduce(&state, .menu(.setPointerSpeed(4)))
+        _ = completeMenu(effects, in: &state)
         #expect(state.config.mice[mouse.key]?.pointer.speed == 4)
         #expect(state.config.mice["*"]?.pointer.speed == 10)
     }
@@ -178,9 +221,12 @@ import Testing
         let unattached = DeviceInfo.key(kind: .mouse, vendorID: 9, productID: 9)
         state.config.mice[unattached] = MouseProfile()
         let effects = AgentReducer.reduce(&state, .menu(.setPointerSpeed(4)))
-        #expect(effects.contains(.persist(.setPointerSpeed(mouse: "*", 4))))
-        #expect(effects.contains(.persist(.setPointerSpeed(mouse: mice[0].key, 4))))
-        #expect(effects.contains(.persist(.setPointerSpeed(mouse: mice[1].key, 4))))
+        let expected: [ConfigEdit] = [
+            .setPointerSpeed(mouse: "*", 4), .setPointerSpeed(mouse: mice[0].key, 4), .setPointerSpeed(mouse: mice[1].key, 4),
+        ]
+        #expect(effects == [.persist(.menu(expected))])
+        #expect(state.config.mice["*"]?.pointer.speed == 10)
+        _ = completeMenu(effects, in: &state)
         #expect(state.config.mice["*"]?.pointer.speed == 4)
         #expect(state.config.mice[mice[0].key]?.pointer.speed == 4)
         #expect(state.config.mice[mice[1].key]?.pointer.speed == 4)
@@ -190,7 +236,8 @@ import Testing
 
     @Test func menuAccelerationTurnsAllConnectedProfilesOff() {
         var (state, mice) = attachedMice(acceleration: [.system, .system])
-        _ = AgentReducer.reduce(&state, .menu(.toggleAcceleration))
+        let effects = AgentReducer.reduce(&state, .menu(.toggleAcceleration))
+        _ = completeMenu(effects, in: &state)
         #expect(state.config.mice["*"]?.pointer.acceleration == .off)
         #expect(state.config.mice[mice[0].key]?.pointer.acceleration == .off)
         #expect(state.config.mice[mice[1].key]?.pointer.acceleration == .off)
@@ -200,7 +247,8 @@ import Testing
         var (state, mice) = attachedMice(acceleration: [.off, .system])
         state.config.mice["*"] = MouseProfile(pointer: PointerSettings(acceleration: .off))
         state.config.mice[mice[1].key]?.pointer = PointerSettings(acceleration: .system, curve: 1.0)
-        _ = AgentReducer.reduce(&state, .menu(.toggleAcceleration))
+        let effects = AgentReducer.reduce(&state, .menu(.toggleAcceleration))
+        _ = completeMenu(effects, in: &state)
         #expect(state.config.mice["*"]?.pointer.acceleration == .system)
         #expect(state.config.mice[mice[0].key]?.pointer.acceleration == .system)
         #expect(state.config.mice[mice[1].key]?.pointer.acceleration == .system)
@@ -210,9 +258,11 @@ import Testing
         var config = KineticConfig()
         config.mice["*"] = MouseProfile(pointer: PointerSettings(acceleration: .custom, curve: 0.9))
         var state = AgentState(config: config)
-        _ = AgentReducer.reduce(&state, .menu(.toggleAcceleration))
+        let effects = AgentReducer.reduce(&state, .menu(.toggleAcceleration))
+        _ = completeMenu(effects, in: &state)
         #expect(state.config.mice["*"]?.pointer.acceleration == .off)
-        _ = AgentReducer.reduce(&state, .menu(.toggleAcceleration))
+        let retry = AgentReducer.reduce(&state, .menu(.toggleAcceleration))
+        _ = completeMenu(retry, in: &state)
         #expect(state.config.mice["*"]?.pointer.acceleration == .custom)
     }
 
@@ -221,14 +271,17 @@ import Testing
         var config = KineticConfig()
         config.mice["*"] = MouseProfile(pointer: PointerSettings(acceleration: .custom))
         var state = AgentState(config: config)
-        _ = AgentReducer.reduce(&state, .menu(.toggleAcceleration))
-        _ = AgentReducer.reduce(&state, .menu(.toggleAcceleration))
+        let effects = AgentReducer.reduce(&state, .menu(.toggleAcceleration))
+        _ = completeMenu(effects, in: &state)
+        let retry = AgentReducer.reduce(&state, .menu(.toggleAcceleration))
+        _ = completeMenu(retry, in: &state)
         #expect(state.config.mice["*"]?.pointer.acceleration == .system)
     }
 
     @Test func menuModelDescribesTheState() {
         var state = AgentState(config: KineticConfig())
-        _ = AgentReducer.reduce(&state, .menu(.toggleAcceleration))
+        let effects = AgentReducer.reduce(&state, .menu(.toggleAcceleration))
+        _ = completeMenu(effects, in: &state)
         let model = MenuBarModel(state: state)
         #expect(model.tiles.count == 6)
         #expect(model.statusText == "Needs permissions")

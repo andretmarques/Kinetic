@@ -30,9 +30,9 @@ final class AgentController {
     private var terminationSource: DispatchSourceSignal?
 
     init() {
-        let config = repository.loadConfig()
-        store = Store(initialState: AgentState(config: config))
-        launchShowsMenuBarIcon = config.showMenuBarIcon
+        let snapshot = (try? repository.loadSnapshot()) ?? ConfigSnapshot()
+        store = Store(initialState: AgentState(config: snapshot.config, history: snapshot.history))
+        launchShowsMenuBarIcon = snapshot.config.showMenuBarIcon
         menuBar = launchShowsMenuBarIcon ? MenuBarModule() : nil
         tap = EventTap(actions: actions)
         pointer = PointerApplier(directory: repository.directory)
@@ -69,6 +69,7 @@ final class AgentController {
         }
 
         observeMessages()
+        refreshConfig()
         deviceMonitor.start()
         wakeMonitor.onWake = { [weak self] in
             self?.store.send(.reapplyRequested)
@@ -163,8 +164,6 @@ final class AgentController {
             publish(status)
         case let .persist(edit):
             persist(edit)
-        case .finishMenu:
-            store.send(.menuFinished(repository.loadConfig()))
         case .renderMenu:
             menuBar?.render(MenuBarModel(state: store.state))
         case let .requestPermission(permission):
@@ -185,25 +184,44 @@ final class AgentController {
         }
     }
 
-    private func persist(_ edit: ConfigEdit) {
-        guard (try? repository.update(edit)) != nil else { return }
-        AgentChannel.post(.configChanged)
+    private func persist(_ change: ConfigChange) {
+        do {
+            let (snapshot, changed) = try repository.commit(change)
+            // Reducer effects can replace this process when restoring icon visibility.
+            if changed { AgentChannel.post(.configChanged) }
+            store.send(.menuFinished(snapshot.config, history: snapshot.history))
+        } catch {
+            let snapshot = (try? repository.loadSnapshot())
+                ?? ConfigSnapshot(config: store.state.config, history: store.state.history)
+            let message = error as? RecoveryError == .stale ? "Settings changed. Try again." : "Couldn’t save. Try again."
+            store.send(.menuFinished(snapshot.config, history: snapshot.history, error: message))
+        }
+    }
+
+    private func refreshConfig() {
+        do {
+            let snapshot = try repository.loadSnapshot()
+            store.send(.configLoaded(snapshot.config, history: snapshot.history))
+        } catch {
+            guard store.state.menuError == nil else { return }
+            store.send(.menuFinished(store.state.config, history: store.state.history, error: "Couldn’t read settings. Try again."))
+        }
     }
 
     private func observeMessages() {
         observe(.configChanged) { controller, _ in
-            controller.store.send(.configLoaded(controller.repository.loadConfig()))
+            controller.refreshConfig()
         }
         observe(.reapplyRequested) { controller, _ in
             controller.store.send(.reapplyRequested)
         }
         observe(.statusRequested) { controller, payload in
+            controller.refreshConfig()
             guard let payload else {
                 controller.observeStatus()
                 return
             }
             guard let nonce = UUID(uuidString: payload) else { return }
-            controller.store.send(.configLoaded(controller.repository.loadConfig()))
             controller.observeStatus()
             controller.publish(controller.store.state.status, answering: nonce)
         }

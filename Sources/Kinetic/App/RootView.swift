@@ -40,6 +40,14 @@ struct RootView: View {
             }
         }
         .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                let shown = store.state.history.undo
+                Button("Undo") {
+                    if let shown { store.send(.restore(shown)) }
+                }
+                .disabled(shown == nil)
+                .id(shown)
+            }
             ToolbarItem(placement: .principal) {
                 if store.state.section?.editsMouse ?? true {
                     MouseDevicePicker()

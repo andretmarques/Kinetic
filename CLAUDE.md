@@ -23,6 +23,10 @@ A macOS 26 app that makes a PC mouse and keyboard feel native on the Mac ([READM
 - Test: `swift test`. On a Mac with Command Line Tools and no Xcode, the macro plugins are not found, so run `SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.sdk swift test -Xswiftc -plugin-path -Xswiftc /Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/testing`.
 - Build the app: `./build.sh` (debug, this Mac's architecture) or `./build.sh release` (universal). Output is `build/Kinetic.app` ([build.sh](build.sh)). Open it only when the user asks: it has the installed app's bundle id, so it replaces the running agent and uses the user's live settings.
 
+## Settings storage
+
+[ConfigRepository](Sources/KineticInfrastructure/ConfigRepository.swift) locks one read, edit and atomic replacement for each settings change. Settings and the agent share the revision, one Undo slot and the checkpoint before the latest changed import or reset. The file keeps the settings keys at the root. Older builds can read them and drop the recovery metadata when they save. Export and import transfer settings alone. Recovery keeps the Mac's login item preference and completed setup.
+
 ## Release
 
 Feature and release PRs target `dev`. The [Verify workflow](.github/workflows/build.yml) runs the release fixtures, Swift tests and universal build. Merge a PR once Verify passes for its reviewed head. `main` tracks the commit shipped in the published release.

@@ -9,6 +9,7 @@ struct GeneralView: View {
 
     @Environment(SettingsStore.self) private var store
     @State private var isConfirmingReset = false
+    @State private var resetSnapshot: ConfigSnapshot?
     @State private var updateState = UpdateState.idle
 
     var body: some View {
@@ -28,12 +29,15 @@ struct GeneralView: View {
         .onDisappear {
             if isChecking { updateState = .idle }
         }
-        .confirmationDialog("Reset all Kinetic settings?", isPresented: $isConfirmingReset) {
+        .confirmationDialog("Reset all Kinetic settings?", isPresented: $isConfirmingReset, presenting: resetSnapshot) { shown in
             Button("Reset", role: .destructive) {
-                store.send(.resetToDefaults)
+                store.send(.resetToDefaults(expected: shown))
             }
-        } message: {
-            Text("This removes every mouse profile, button mapping and keyboard setting. You can't undo it, but you can Export first.")
+        } message: { _ in
+            Text("Reset clears your profiles and mappings. You can restore them until the next import or reset.")
+        }
+        .onChange(of: isConfirmingReset) { _, isPresented in
+            if !isPresented { resetSnapshot = nil }
         }
     }
 
@@ -128,7 +132,18 @@ struct GeneralView: View {
                 }
                 Spacer()
                 Button("Reset to Defaults…", role: .destructive) {
+                    resetSnapshot = store.state.snapshot
                     isConfirmingReset = true
+                }
+                .disabled(!store.state.configAvailable)
+            }
+            if let shown = store.state.history.checkpoint {
+                LabeledContent {
+                    Text(RecoveryKind.restoreWarning)
+                        .foregroundStyle(.secondary)
+                } label: {
+                    Button(shown.kind.restoreTitle) { store.send(.restore(shown)) }
+                        .id(shown)
                 }
             }
             Button("Show setup again") {

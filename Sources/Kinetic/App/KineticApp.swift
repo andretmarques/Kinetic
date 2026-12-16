@@ -11,8 +11,11 @@ struct KineticApp: App {
 
     init() {
         let repository = ConfigRepository()
+        let loaded = try? repository.loadSnapshot()
+        let snapshot = loaded ?? ConfigSnapshot()
         let store = SettingsStore(
-            initialState: SettingsState(config: repository.loadConfig(), status: repository.loadStatus())
+            initialState: SettingsState(config: snapshot.config, status: repository.loadStatus(),
+                                        history: snapshot.history, configAvailable: loaded != nil)
         )
         let effects = SettingsEffectHandler(store: store, repository: repository)
         store.effectHandler = { effects.handle($0) }

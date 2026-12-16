@@ -6,6 +6,7 @@ public enum MenuBarCommand: Codable, Equatable, Sendable {
     case toggleAcceleration
     case toggleFunctionKeys
     case setPointerSpeed(Double)
+    case restore(RecoveryAction)
     case openSettings
     case openProfile
     case quit
@@ -25,6 +26,8 @@ public struct MenuBarModel: Codable, Equatable, Sendable {
         public let closesPanel: Bool
     }
 
+    public let history: HistoryControls
+    public let menuError: String?
     public let profile: MouseProfileUse
     public let health: Health
     public let statusText: String
@@ -34,6 +37,8 @@ public struct MenuBarModel: Codable, Equatable, Sendable {
     public let showsGain: Bool
 
     public init(state: AgentState) {
+        history = state.history
+        menuError = state.menuError
         self.profile = state.profile
         let config = state.config
         let profile = config.mouseProfile(for: state.activeMouseKey)

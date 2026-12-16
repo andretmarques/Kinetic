@@ -1,3 +1,5 @@
+import Foundation
+
 /// One change to the config. Edits are small and independent, so the settings app and the agent
 /// can each apply theirs to the latest file on disk without overwriting the other's.
 public enum ConfigEdit: Equatable, Sendable {
@@ -20,7 +22,6 @@ public enum ConfigEdit: Equatable, Sendable {
     case setAgentEnabled(Bool)
     case setDeviceHidden(key: String, Bool)
     case completeOnboarding(OnboardingChoices?)
-    case replaceAll(KineticConfig)
 
     public func apply(to config: inout KineticConfig) {
         switch self {
@@ -67,8 +68,6 @@ public enum ConfigEdit: Equatable, Sendable {
         case let .completeOnboarding(choices):
             choices?.apply(to: &config)
             config.onboardingDone = true
-        case let .replaceAll(replacement):
-            config = replacement
         }
     }
 }
@@ -109,4 +108,63 @@ extension KineticConfig {
         change(&profile)
         mice[key] = profile
     }
+}
+
+public struct ConfigSnapshot: Equatable, Sendable {
+    public let config: KineticConfig
+    public let history: HistoryControls
+
+    public init(config: KineticConfig = KineticConfig(), history: HistoryControls = .init()) {
+        self.config = config
+        self.history = history
+    }
+}
+
+public struct HistoryControls: Codable, Equatable, Sendable {
+    public let revision: UUID?
+    public let undo: RecoveryAction?
+    public let checkpoint: RecoveryAction?
+
+    public init(revision: UUID? = nil, undo: RecoveryAction? = nil, checkpoint: RecoveryAction? = nil) {
+        self.revision = revision
+        self.undo = undo
+        self.checkpoint = checkpoint
+    }
+}
+
+public struct RecoveryAction: Codable, Equatable, Hashable, Sendable {
+    public let slot: UUID
+    public let revision: UUID
+    public let kind: RecoveryKind
+
+    public init(slot: UUID, revision: UUID, kind: RecoveryKind) {
+        self.slot = slot
+        self.revision = revision
+        self.kind = kind
+    }
+}
+
+public enum RecoveryKind: String, Codable, Hashable, Sendable {
+    case edit, importSettings, reset
+
+    public var restoreTitle: String {
+        switch self {
+        case .edit: "Undo"
+        case .importSettings: "Restore before Import"
+        case .reset: "Restore before Reset"
+        }
+    }
+
+    public static let restoreWarning = "Replaces changes made since then."
+}
+
+public enum ConfigChange: Equatable, Sendable {
+    case edit(ConfigEdit)
+    case menu([ConfigEdit])
+    case replace(KineticConfig, kind: RecoveryKind, expected: ConfigSnapshot)
+    case restore(RecoveryAction)
+}
+
+public enum RecoveryError: Error, Equatable {
+    case stale
 }
