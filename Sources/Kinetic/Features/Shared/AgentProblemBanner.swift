@@ -13,8 +13,10 @@ struct AgentProblemBanner: View {
                     .font(.callout)
                     .lineLimit(2)
                 Spacer()
-                Button(banner.actionTitle) {
-                    store.send(banner.intent)
+                if banner != .startupOff(.notRegistered) {
+                    Button(banner.actionTitle) {
+                        store.send(banner.intent)
+                    }
                 }
             }
             .padding(.horizontal, 16)
