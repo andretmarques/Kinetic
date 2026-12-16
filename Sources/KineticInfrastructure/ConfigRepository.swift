@@ -30,7 +30,7 @@ public struct ConfigRepository: Sendable {
 
     public init(directory: URL = ConfigRepository.defaultDirectory) {
         self.init(directory: directory, profileAgentPIDs: {
-            RunningProcesses.identifiers(named: KineticIdentifiers.agentExecutable)
+            RunningProcesses.identifiersForCurrentUser(named: KineticIdentifiers.agentExecutable)
         })
     }
 
@@ -47,18 +47,25 @@ public struct ConfigRepository: Sendable {
     }
 
     public func loadConfig() -> KineticConfig {
+        if let config = try? readConfig() { return config }
+        return (try? withExclusiveLock(loadConfigLocked)) ?? KineticConfig()
+    }
+
+    private func readConfig() throws -> KineticConfig {
         guard let data = try? Data(contentsOf: configURL) else { return KineticConfig() }
-        if let config = try? JSONDecoder().decode(KineticConfig.self, from: data) {
-            return config
-        }
-        keepUnreadableConfig()
+        return try JSONDecoder().decode(KineticConfig.self, from: data)
+    }
+
+    private func loadConfigLocked() -> KineticConfig {
+        if let config = try? readConfig() { return config }
+        rename(configURL.path, backupURL.path)
         return KineticConfig()
     }
 
     @discardableResult
     public func update(_ edit: ConfigEdit) throws -> KineticConfig {
         try withExclusiveLock {
-            var config = loadConfig()
+            var config = loadConfigLocked()
             edit.apply(to: &config)
             try Self.encoder.encode(config).write(to: configURL, options: .atomic)
             return config
@@ -141,6 +148,8 @@ public struct ConfigRepository: Sendable {
             do {
                 config = try Self.importConfig(from: Data(contentsOf: configURL))
             } catch CocoaError.fileReadNoSuchFile {
+                var backup = stat()
+                guard lstat(backupURL.path, &backup) == -1, errno == ENOENT else { return nil }
                 config = KineticConfig()
             }
             guard status.confirmedProfile(config: config).key != nil, hasLiveProfileWriter(status) else { return nil }
@@ -206,11 +215,6 @@ public struct ConfigRepository: Sendable {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         return encoder
-    }
-
-    private func keepUnreadableConfig() {
-        try? FileManager.default.removeItem(at: backupURL)
-        try? FileManager.default.moveItem(at: configURL, to: backupURL)
     }
 
     private func withExclusiveLock<Result>(_ body: () throws -> Result) throws -> Result {

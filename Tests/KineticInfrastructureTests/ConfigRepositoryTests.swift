@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import KineticDomain
 import Testing
@@ -276,6 +277,89 @@ import Testing
         #expect(!FileManager.default.fileExists(atPath: settings.directory.appendingPathComponent("config.json").path))
     }
 
+    @Test func quarantinedConfigCannotAuthorizeProfileNavigation() throws {
+        let agent = makeRepository()
+        let settings = ConfigRepository(directory: agent.directory, profileAgentPIDs: { [42] })
+        let bundle = agent.directory.appendingPathComponent("Kinetic.app")
+        let configURL = agent.directory.appendingPathComponent("config.json")
+        let backupURL = agent.directory.appendingPathComponent("config.corrupt.json")
+        let mouse = DeviceInfo(kind: .mouse, vendorID: 1, productID: 2, name: "A", isApple: false, isBuiltIn: false)
+        let writer = UUID()
+        let nonce = UUID()
+        var saved = KineticConfig()
+        saved.mice[mouse.key] = saved.mice["*"]
+        try ConfigRepository.exportData(saved).write(to: configURL)
+
+        var status = AgentStatus(eventTapActive: true, devices: [mouse])
+        status.profile = saved.mouseProfileUse(devices: [mouse])
+        #expect(status.profile == .device(key: mouse.key, name: mouse.name))
+        status.writer = writer
+        status.writerPID = 42
+        try agent.saveStatus(status)
+        let click = try agent.beginProfile(for: bundle, writer: writer, now: 1)
+        #expect(try agent.markReady(click, now: 1))
+        let ready = try #require(settings.readyProfile(for: bundle, now: 1))
+
+        let malformed = Data("{".utf8)
+        try malformed.write(to: configURL)
+        #expect(agent.loadConfig() == KineticConfig())
+        #expect(settings.loadConfig() == KineticConfig())
+        #expect(try Data(contentsOf: backupURL) == malformed)
+        #expect(!FileManager.default.fileExists(atPath: configURL.path))
+        status.profile = .shared
+        status.requestID = nonce
+        try agent.saveStatus(status)
+        for request in [nil, ready] {
+            #expect(try settings.takeProfile(request, for: bundle, nonce: nonce, deadline: 3, now: 2) == nil)
+        }
+
+        try ConfigRepository.exportData(saved).write(to: configURL)
+        status.profile = .device(key: mouse.key, name: mouse.name)
+        try agent.saveStatus(status)
+        let freshClick = try agent.beginProfile(for: bundle, writer: writer, now: 2)
+        #expect(try agent.markReady(freshClick, now: 2))
+        let freshReady = try #require(settings.readyProfile(for: bundle, now: 2))
+        for request in [nil, freshReady] {
+            let (config, confirmed) = try #require(try settings.takeProfile(request, for: bundle, nonce: nonce, deadline: 3, now: 2))
+            #expect(config == saved)
+            #expect(confirmed.confirmedProfile(config: config).key == mouse.key)
+        }
+        #expect(try Data(contentsOf: backupURL) == malformed)
+    }
+
+    @Test func profileWriterIgnoresAnotherUsersAgent() {
+        let localAgent: pid_t = 42
+        let foreignAgent: pid_t = 43
+        let localOther: pid_t = 44
+        let foreignUID = getuid() == 0 ? 1 : 0
+        let name = KineticIdentifiers.agentExecutable
+        let pids = RunningProcesses.identifiersForCurrentUser(named: name, listPIDs: { type, uid, buffer, bytes in
+            let candidates: [(pid_t, uid_t)] = [
+                (localAgent, getuid()), (foreignAgent, uid_t(foreignUID)), (localOther, getuid()),
+            ]
+            let matches = candidates.filter { type != UInt32(PROC_UID_ONLY) || $0.1 == uid }
+            let size = Int32(matches.count * MemoryLayout<pid_t>.stride)
+            if let buffer {
+                guard bytes >= size else { return 0 }
+                let output = buffer.assumingMemoryBound(to: pid_t.self)
+                for (index, candidate) in matches.enumerated() {
+                    output[index] = candidate.0
+                }
+            }
+            return size
+        }, processName: { $0 == localOther ? "Other" : name })
+        #expect(pids == [localAgent])
+
+        let agent = makeRepository()
+        let settings = ConfigRepository(directory: agent.directory, profileAgentPIDs: { pids })
+        var status = AgentStatus()
+        status.writer = UUID()
+        status.writerPID = localAgent
+        #expect(settings.hasLiveProfileWriter(status))
+        status.writerPID = foreignAgent
+        #expect(!settings.hasLiveProfileWriter(status))
+    }
+
     @Test func writerProof() throws {
         let agent = makeRepository()
         let settings = ConfigRepository(directory: agent.directory, profileAgentPIDs: { [42] })
@@ -399,6 +483,25 @@ import Testing
         #expect(repository.loadConfig() == KineticConfig())
         let backup = repository.directory.appendingPathComponent("config.corrupt.json")
         #expect(FileManager.default.fileExists(atPath: backup.path))
+    }
+
+    @Test func concurrentCorruptReadersKeepBackup() async throws {
+        let agent = makeRepository()
+        let settings = ConfigRepository(directory: agent.directory)
+        let configURL = agent.directory.appendingPathComponent("config.json")
+        let backupURL = agent.directory.appendingPathComponent("config.corrupt.json")
+        let malformed = Data("{".utf8)
+        try Data("older backup".utf8).write(to: backupURL)
+        try malformed.write(to: configURL)
+
+        await withTaskGroup(of: Void.self) { group in
+            for reader in [agent, settings, agent, settings] {
+                group.addTask { #expect(reader.loadConfig() == KineticConfig()) }
+            }
+        }
+        #expect(settings.loadConfig() == KineticConfig())
+        #expect(try Data(contentsOf: backupURL) == malformed)
+        #expect(!FileManager.default.fileExists(atPath: configURL.path))
     }
 
     @Test func statusRoundTrips() throws {
