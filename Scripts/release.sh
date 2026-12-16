@@ -45,9 +45,32 @@ require_on_dev() {
 }
 
 require_ahead_of_main() {
-    [[ "$1" != "$(git rev-parse origin/main)" ]] &&
-        git merge-base --is-ancestor origin/main "$1" ||
+    [[ "$1" != "$2" ]] && git merge-base --is-ancestor "$2" "$1" ||
         fail "The candidate must be ahead of origin/main."
+}
+
+plist_value() {
+    python3 -c '
+import plistlib
+import sys
+
+print(plistlib.loads(sys.stdin.buffer.read())[sys.argv[1]])
+' "$1"
+}
+
+require_newer_build() {
+    local sha="$1" previous="$2" label="$3" plist build prior_build LC_ALL=C
+    for plist in Packaging/{Kinetic,KineticAgent}-Info.plist; do
+        build=$(git show "$sha:$plist" | plist_value CFBundleVersion) || return
+        [[ "$build" =~ ^0*([1-9][0-9]*)$ ]] || fail "Invalid candidate build number in $plist."
+        build=${BASH_REMATCH[1]}
+        prior_build=$(git show "$previous:$plist" | plist_value CFBundleVersion) || return
+        [[ "$prior_build" =~ ^0*([1-9][0-9]*)$ ]] || fail "Invalid build number on $label in $plist."
+        prior_build=${BASH_REMATCH[1]}
+        if [[ ${#build} -lt ${#prior_build} || ( ${#build} -eq ${#prior_build} && ! "$build" > "$prior_build" ) ]]; then
+            fail "The build number in $plist must be greater than on $label."
+        fi
+    done
 }
 
 remote_tag() {
@@ -68,9 +91,9 @@ check_candidate() {
     local version="$1" tag plist build app_build=''
     tag=$(tag_for_version "$version")
     for plist in Packaging/{Kinetic,KineticAgent}-Info.plist; do
-        [[ $(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$plist") == "$version" ]] ||
+        [[ $(plist_value CFBundleShortVersionString <"$plist") == "$version" ]] ||
             fail "$plist must have version $version."
-        build=$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' "$plist")
+        build=$(plist_value CFBundleVersion <"$plist") || return
         [[ "$build" =~ ^[0-9]*[1-9][0-9]*$ && ( -z "$app_build" || "$build" == "$app_build" ) ]] ||
             fail "Both plists must have the same positive build number."
         app_build="$build"
@@ -82,8 +105,30 @@ check_candidate() {
     echo "$tag"
 }
 
+require_release_order() {
+    local sha="$1" main_sha managed prior prior_tag prior_sha
+    managed=$(jq -c '.[] | select(.draft == false and ((.body // "") | contains("<!-- kinetic-build")))') || return
+    fetch_branches || return
+    main_sha=$(git rev-parse origin/main) || return
+    require_on_dev "$sha"
+    require_ahead_of_main "$sha" "$main_sha"
+    require_newer_build "$sha" "$main_sha" main || return
+
+    while IFS= read -r prior; do
+        [[ -n "$prior" ]] || continue
+        prior_tag=$(jq -er '.tag_name' <<<"$prior") || return
+        version_for_tag "$prior_tag" >/dev/null || return
+        prior_sha=$(remote_tag "$prior_tag") || return
+        Scripts/draft-release.sh verify-asset "$prior_sha" <<<"$prior" >/dev/null ||
+            fail "Published release $prior_tag has mismatched build provenance."
+        git merge-base --is-ancestor "$prior_sha" "$sha" ||
+            fail "Published release $prior_tag is newer or divergent."
+        require_newer_build "$sha" "$prior_sha" "$prior_tag" || return
+    done <<<"$managed"
+}
+
 publish() {
-    local tag="$1" user releases release id sha managed prior prior_tag prior_sha current_sha
+    local tag="$1" user releases release id sha current_sha
     version_for_tag "$tag" >/dev/null
     use_origin_repo
     user=$(gh api user)
@@ -96,21 +141,7 @@ publish() {
     sha=$(remote_tag "$tag")
     Scripts/draft-release.sh verify-asset "$sha" <<<"$release" >/dev/null ||
         fail "The draft DMG does not match the live tag and its build record."
-    fetch_branches
-    require_on_dev "$sha"
-    require_ahead_of_main "$sha"
-
-    managed=$(jq -c '.[] | select(.draft == false and ((.body // "") | contains("<!-- kinetic-build")))' <<<"$releases")
-    while IFS= read -r prior; do
-        [[ -n "$prior" ]] || continue
-        prior_tag=$(jq -er '.tag_name' <<<"$prior")
-        version_for_tag "$prior_tag" >/dev/null
-        prior_sha=$(remote_tag "$prior_tag")
-        Scripts/draft-release.sh verify-asset "$prior_sha" <<<"$prior" >/dev/null ||
-            fail "Published release $prior_tag has mismatched build provenance."
-        git merge-base --is-ancestor "$prior_sha" "$sha" ||
-            fail "Published release $prior_tag is newer or divergent."
-    done <<<"$managed"
+    require_release_order "$sha" <<<"$releases"
 
     release=$(gh api "repos/$GH_REPO/releases/$id")
     jq -e --arg tag "$tag" --argjson id "$id" '.id == $id and .tag_name == $tag and .draft == true' \

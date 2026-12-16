@@ -28,10 +28,12 @@ fetch_branches
 require_on_dev "$sha"
 current_sha=$(remote_tag "$tag")
 [[ "$current_sha" == "$sha" ]] || fail "$tag moved during promotion."
-if [[ "$sha" == "$(git rev-parse origin/main)" ]]; then
+main_sha=$(git rev-parse origin/main)
+if [[ "$sha" == "$main_sha" ]]; then
     echo "$tag is already promoted at $sha."
     exit 0
 fi
-require_ahead_of_main "$sha"
+require_ahead_of_main "$sha" "$main_sha"
+require_newer_build "$sha" "$main_sha" main
 git push --quiet origin "$sha:refs/heads/main"
 echo "Promoted $tag to main at $sha."

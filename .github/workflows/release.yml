@@ -38,30 +38,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ inputs.version }}
           COMMIT: ${{ inputs.commit }}
-        run: |
-          if [[ ! "$COMMIT" =~ ^[0-9a-f]{40}$ || "$COMMIT" != "$GITHUB_SHA" || "$COMMIT" != "$(git rev-parse HEAD)" ]]; then
-              echo "::error::The candidate must match the dispatch SHA."
-              exit 1
-          fi
-          source Scripts/release.sh
-          fetch_branches
-          require_on_dev "$COMMIT"
-          tag=$(Scripts/release.sh --check "$VERSION")
-          mode=$(Scripts/draft-release.sh preflight "$tag" "$COMMIT")
-          require_ahead_of_main "$COMMIT"
-          for plist in Packaging/{Kinetic,KineticAgent}-Info.plist; do
-              main_build=$(git show "origin/main:$plist" | plutil -extract CFBundleVersion raw -o - -)
-              build=$(plutil -extract CFBundleVersion raw -o - "$plist")
-              [[ "$main_build" =~ ^0*([1-9][0-9]*)$ ]] || fail "Invalid build number on main in $plist."
-              main_build=${BASH_REMATCH[1]}
-              [[ "$build" =~ ^0*([1-9][0-9]*)$ ]] || fail "Invalid candidate build number in $plist."
-              build=${BASH_REMATCH[1]}
-              if [[ ${#build} -lt ${#main_build} || ( ${#build} -eq ${#main_build} && ! "$build" > "$main_build" ) ]]; then
-                  fail "The build number in $plist must be greater than on main."
-              fi
-          done
-          printf 'tag=%s\nmode=%s\n' "$tag" "$mode" >>"$GITHUB_OUTPUT"
-          echo "$tag at $COMMIT: $mode"
+        run: Scripts/draft-release.sh candidate "$VERSION" "$COMMIT"
 
       - name: Run tests
         if: steps.candidate.outputs.mode == 'build'

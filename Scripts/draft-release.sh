@@ -17,19 +17,32 @@ verify_asset() {
 }
 
 preflight() {
-    local tag="$1" sha="$2" tag_sha release
-    release=$(release_list | release_for_tag "$tag") || return
+    local tag="$1" sha="$2" tag_sha releases release mode
+    releases=$(release_list) || return
+    release=$(release_for_tag "$tag" <<<"$releases") || return
     tag_sha=$(remote_tag "$tag") || return
     if [[ "$release" != null ]]; then
         [[ $(jq -r '.draft' <<<"$release") == true ]] ||
             fail "$tag is published. Use promote-release.yml to reconcile it."
         [[ "$tag_sha" == "$sha" ]] && verify_asset "$sha" <<<"$release" >/dev/null ||
             fail "$tag has an incomplete or mismatched draft. Repair the draft or its tag before retrying."
-        echo reuse
+        mode=reuse
     else
         [[ -z "$tag_sha" || "$tag_sha" == "$sha" ]] || fail "$tag has a tag for a different commit."
-        echo build
+        mode=build
     fi
+    require_release_order "$sha" <<<"$releases" || return
+    echo "$mode"
+}
+
+candidate() {
+    local version="$1" sha="$2" tag mode
+    [[ "$sha" =~ ^[0-9a-f]{40}$ && "$sha" == "${GITHUB_SHA:-}" && "$sha" == "$(git rev-parse HEAD)" ]] ||
+        fail "The candidate must match the dispatch SHA."
+    tag=$(check_candidate "$version")
+    mode=$(preflight "$tag" "$sha")
+    printf 'tag=%s\nmode=%s\n' "$tag" "$mode" >>"$GITHUB_OUTPUT"
+    echo "$tag at $sha: $mode"
 }
 
 upload() (
@@ -77,6 +90,11 @@ upload() (
 )
 
 case "${1:-}" in
+    candidate)
+        [[ $# == 3 ]] || fail 'Usage: draft-release.sh candidate <version> <sha>'
+        use_origin_repo
+        candidate "$2" "$3"
+        ;;
     preflight)
         [[ $# == 3 && "$3" =~ ^[0-9a-f]{40}$ ]] || fail 'Usage: draft-release.sh preflight <tag> <sha>'
         version_for_tag "$2" >/dev/null
@@ -99,5 +117,5 @@ case "${1:-}" in
         [[ $# == 2 && "$2" =~ ^[0-9a-f]{40}$ ]] || fail 'Usage: draft-release.sh verify-asset <sha>'
         verify_asset "$2"
         ;;
-    *) fail 'Usage: draft-release.sh preflight | package | upload | verify-asset' ;;
+    *) fail 'Usage: draft-release.sh candidate | preflight | package | upload | verify-asset' ;;
 esac

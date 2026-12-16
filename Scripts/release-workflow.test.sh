@@ -156,6 +156,22 @@ dispatch() (
     echo "pass: release workflow dispatch"
 )
 
+upload_step() (
+    awk '
+        /^      - / { guarded = run = 0 }
+        /^        id: package$/ { package = 1 }
+        /^        if: steps[.]package[.]outcome == \047success\047$/ { guarded = package }
+        /^        run: [|]$/ { run = guarded; next }
+        /^        [^ ]/ { run = 0 }
+        /^          Scripts\/draft-release[.]sh upload / {
+            if (!run) invalid = 1
+            found = 1
+        }
+        run && /^          / { sub(/^          /, ""); print }
+        END { if (!found || invalid) exit 1 }
+    ' "$1" || fail "upload must require successful packaging"
+)
+
 draft() (
     setup
     local tag=alpha-2.0 dmg="$fixture/Kinetic.dmg"
@@ -171,24 +187,18 @@ SHIM
 
     local workflow="$root/.github/workflows/release.yml"
     [[ -f "$workflow" ]] || fail "draft workflow must pin the candidate before packaging"
-    awk '/id: candidate$/ { candidate = 1 }
-         candidate && /^        run: [|]$/ { run = 1; next }
-         run && /^          / { sub(/^          /, ""); print; next }
-         run { exit }' "$workflow" >"$fixture/validate"
-    [[ -s "$fixture/validate" ]] || fail "missing candidate validation step"
-    export VERSION=$tag COMMIT=$candidate GITHUB_SHA=$candidate GITHUB_OUTPUT="$fixture/dispatch-output"
-    GITHUB_SHA=$main reject 'dispatch SHA' bash -eo pipefail "$fixture/validate"
-    COMMIT=$main GITHUB_SHA=$main reject 'dispatch SHA' bash -eo pipefail "$fixture/validate"
-    /usr/libexec/PlistBuddy -c 'Set CFBundleVersion 6' Packaging/Kinetic-Info.plist
-    /usr/libexec/PlistBuddy -c 'Set CFBundleVersion 6' Packaging/KineticAgent-Info.plist
-    reject 'greater than' bash -eo pipefail "$fixture/validate"
-    git restore Packaging
-    bash -eo pipefail "$fixture/validate"
+    grep -Fq 'run: Scripts/draft-release.sh candidate "$VERSION" "$COMMIT"' "$workflow" ||
+        fail "missing candidate validation step"
+    export GITHUB_SHA=$candidate GITHUB_OUTPUT="$fixture/dispatch-output"
+    GITHUB_SHA=$main reject 'dispatch SHA' Scripts/draft-release.sh candidate "$tag" "$candidate"
+    GITHUB_SHA=$main reject 'dispatch SHA' Scripts/draft-release.sh candidate "$tag" "$main"
+    Scripts/draft-release.sh candidate "$tag" "$candidate"
     grep -Fxq 'mode=build' "$GITHUB_OUTPUT" || fail "workflow did not request build"
-    awk '/id: package$/ { package = 1 }
-         /        if: .*steps.package.outcome == .success./ { upload = package }
-         /Scripts\/draft-release.sh upload/ { exit !upload }
-         END { if (!upload) exit 1 }' "$workflow" || fail "upload must require successful packaging"
+    upload_step "$workflow" >"$fixture/upload"
+    sed '/^          Scripts\/draft-release.sh upload /d' "$workflow" >"$fixture/no-upload.yml"
+    reject 'upload must require successful packaging' upload_step "$fixture/no-upload.yml"
+    sed '/^        if: steps.package.outcome/d' "$workflow" >"$fixture/no-guard.yml"
+    reject 'upload must require successful packaging' upload_step "$fixture/no-guard.yml"
 
     local mode
     mode=$(Scripts/draft-release.sh preflight "$tag" "$candidate") || fail "a new candidate must reach packaging"
@@ -208,7 +218,7 @@ SHIM
 
     rm "$fixture/signing-error"
     GH_TOKEN=github GITHUB_TOKEN=github Scripts/draft-release.sh package "$fixture/bin/debut" "$tag" "$dmg"
-    Scripts/draft-release.sh upload "$tag" "$candidate" "$dmg"
+    TAG=$tag COMMIT=$candidate RUNNER_TEMP=$fixture bash -eo pipefail "$fixture/upload"
     [[ $(git cat-file -t "refs/tags/$tag") == tag ]] || fail "release tag must be annotated"
     [[ $(git ls-remote origin "refs/tags/$tag^{}" | cut -f1) == "$candidate" ]] ||
         fail "tag must point to the verified commit"
@@ -233,18 +243,46 @@ SHIM
     git push -q origin dev
     git switch -q --detach "$candidate"
     : >"$GITHUB_OUTPUT"
-    bash -eo pipefail "$fixture/validate"
+    Scripts/draft-release.sh candidate "$tag" "$candidate"
     grep -Fxq 'mode=reuse' "$GITHUB_OUTPUT" || fail "original run must reuse its draft after dev advances"
 
     cp "$fixture/releases.json" "$fixture/complete.json"
+    local newer
+    newer=$(git rev-parse origin/dev)
+    git tag alpha-2.1 "$newer"
+    git push -q origin refs/tags/alpha-2.1
+    release_json alpha-2.1 "$newer" 43 false >"$fixture/newer.json"
+    jq -s '.[0] + [[.[1]]]' "$fixture/complete.json" "$fixture/newer.json" >"$fixture/releases.json"
+    reject 'newer or divergent' Scripts/draft-release.sh preflight "$tag" "$candidate"
+    [[ $(remote_main) == "$main" ]] || fail "fixture requires the newer release to be pending promotion"
+
     jq '.[0][0].assets[0].digest = "sha256:wrong"' "$fixture/complete.json" >"$fixture/releases.json"
     reject 'Repair' Scripts/draft-release.sh preflight "$tag" "$candidate"
     jq '.[0][0].assets = []' "$fixture/complete.json" >"$fixture/releases.json"
     reject 'Repair' Scripts/draft-release.sh preflight "$tag" "$candidate"
+    echo '[[]]' >"$fixture/releases.json"
+    [[ $(Scripts/draft-release.sh preflight "$tag" "$candidate") == build ]] ||
+        fail "deleting only the incomplete draft must allow a retry"
+    Scripts/draft-release.sh upload "$tag" "$candidate" "$dmg"
+    [[ $(Scripts/draft-release.sh preflight "$tag" "$candidate") == reuse &&
+       $(git ls-remote origin "refs/tags/$tag^{}" | cut -f1) == "$candidate" ]] ||
+        fail "the retry must recreate the draft and preserve its tag"
+
     jq '.[0][0].draft = false' "$fixture/complete.json" >"$fixture/releases.json"
     reject 'reconcile' Scripts/draft-release.sh preflight "$tag" "$candidate"
     touch "$fixture/api-error"
     reject 'API unavailable' Scripts/draft-release.sh preflight "$tag" "$candidate"
+
+    rm "$fixture/api-error"
+    echo '[[]]' >"$fixture/releases.json"
+    git switch -q dev
+    version alpha-2.2 6
+    git add Packaging ReleaseNotes
+    git commit -qm 'candidate equals main build'
+    git push -q origin dev
+    local stale_build
+    stale_build=$(git rev-parse HEAD)
+    GITHUB_SHA=$stale_build reject 'greater than on main' Scripts/draft-release.sh candidate alpha-2.2 "$stale_build"
     echo "pass: release workflow draft"
 )
 
@@ -300,7 +338,48 @@ publish() (
     if grep -q '^api --method PATCH ' "$fixture/gh.log"; then
         fail "invalid publication sent a PATCH"
     fi
+    publish_build_order
     echo "pass: release workflow publish"
+)
+
+publish_build_order() (
+    setup
+    local prior_tag=alpha-2.0 prior tag sha build
+    version "$prior_tag" 8
+    git commit -qam 'first draft at build 8'
+    prior=$(git rev-parse HEAD)
+    git tag "$prior_tag"
+    git push -q origin dev "refs/tags/$prior_tag"
+    release_json "$prior_tag" "$prior" 42 true >"$fixture/prior.json"
+
+    for build in 7 8; do
+        tag="alpha-3.$build"
+        version "$tag" "$build"
+        git add Packaging ReleaseNotes
+        git commit -qm "second draft at build $build"
+        sha=$(git rev-parse HEAD)
+        git tag "$tag"
+        git push -q origin dev "refs/tags/$tag"
+        release_json "$tag" "$sha" 43 true >"$fixture/next-$build.json"
+        jq -s 'map([.])' "$fixture/prior.json" "$fixture/next-$build.json" >"$fixture/releases.json"
+        [[ $(Scripts/draft-release.sh preflight "$tag" "$sha") == reuse ]] ||
+            fail "both builds exceed main before the first release is published"
+    done
+
+    for build in 7 8; do
+        tag="alpha-3.$build"
+        jq -s 'map([.]) | .[0][0].draft = false' "$fixture/prior.json" "$fixture/next-$build.json" >"$fixture/releases.json"
+        version "$tag" 9
+        sha=$(git rev-parse "$tag")
+        reject "greater than on $prior_tag" Scripts/draft-release.sh preflight "$tag" "$sha"
+        reject "greater than on $prior_tag" Scripts/release.sh --publish "$tag"
+        [[ $(remote_main) == "$main" ]] || fail "fixture requires the first release to be pending promotion"
+    done
+    git push -q origin "$prior:refs/heads/main"
+    reject 'greater than on main' Scripts/release.sh --publish "$tag"
+    if grep -q '^api --method PATCH ' "$fixture/gh.log"; then
+        fail "build regression sent a PATCH"
+    fi
 )
 
 remote_main() {
@@ -378,6 +457,14 @@ CASES
     GITHUB_EVENT_NAME=release TAG=$tag GITHUB_SHA=$candidate RELEASE_ID=42 promotion_step
     [[ $(remote_main) == "$candidate" && $(git ls-remote origin refs/heads/dev | cut -f1) == "$newer" ]] ||
         fail "promotion must advance main to the tag and leave newer dev alone"
+
+    # A release published directly on GitHub still has to advance the build number.
+    git tag beta-3 "$newer"
+    git push -q origin refs/tags/beta-3
+    release_json beta-3 "$newer" 43 false | jq '[ [.] ]' >"$fixture/releases.json"
+    reject 'greater than on main' Scripts/promote-release.sh beta-3 "$newer" 43
+    [[ $(remote_main) == "$candidate" ]] || fail "promotion regressed the build number"
+    jq '[ [.] ]' "$fixture/candidate.json" >"$fixture/releases.json"
 
     git push -q origin "$newer:refs/heads/main"
     reject 'ahead of origin/main' Scripts/promote-release.sh "$tag" "$candidate" 42
@@ -462,6 +549,10 @@ docs() {
         grep -Fq 'CLAUDE.md#release' "$readme" &&
         [[ $(grep -Fc 'https://github.com/andretmarques/Kinetic/releases/latest/download/Kinetic.dmg' "$readme") == 2 ]] ||
         fail "missing draft, publish or reconciliation instructions or published download links"
+    grep -Fq 'gh release delete <tag>' "$guide" &&
+        grep -Fq 'keeps the existing tag' "$guide" &&
+        grep -Fq 'recorded SHA' "$guide" ||
+        fail "missing recovery instructions for deleting only the draft and rerunning its pinned workflow"
     echo "pass: release workflow docs"
 }
 
