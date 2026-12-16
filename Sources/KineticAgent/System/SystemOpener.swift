@@ -6,18 +6,20 @@ enum SystemOpener {
         run(["-b", bundleIdentifier])
     }
 
-    static func open(path: String) {
-        run([path])
+    static func open(path: String, onSuccess: (@MainActor @Sendable () -> Void)? = nil) {
+        run([path], onSuccess: onSuccess)
     }
 
-    private static func run(_ arguments: [String]) {
+    private static func run(_ arguments: [String], onSuccess: (@MainActor @Sendable () -> Void)? = nil) {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
         process.arguments = arguments
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
         process.terminationHandler = { finished in
-            if finished.terminationStatus != 0 {
+            if finished.terminationReason == .exit && finished.terminationStatus == 0 {
+                if let onSuccess { DispatchQueue.main.async { onSuccess() } }
+            } else {
                 DispatchQueue.main.async {
                     SystemBeep.play()
                 }

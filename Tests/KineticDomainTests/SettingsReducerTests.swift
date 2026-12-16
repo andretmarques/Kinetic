@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 @testable import KineticDomain
 
@@ -6,6 +7,136 @@ import Testing
 
     private func makeState(config: KineticConfig = KineticConfig(), devices: [DeviceInfo] = []) -> SettingsState {
         SettingsState(config: config, status: AgentStatus(devices: devices))
+    }
+
+    @Test func liveProfileOnly() {
+        var state = makeState()
+        state.agentRunning = true
+        var live = AgentStatus(eventTapActive: true, devices: [mouse])
+        live.profile = .device(key: mouse.key, name: mouse.name)
+        state.config.mice[mouse.key] = MouseProfile()
+        state.status = live
+        #expect(state.liveProfile == .unavailable)
+
+        let read = UUID()
+        let newer = UUID()
+        _ = SettingsReducer.reduce(&state, .beginProfile(read, purpose: .refresh, deadline: 2))
+        _ = SettingsReducer.reduce(&state, .confirmProfile(UUID(), live, now: 1))
+        #expect(state.liveProfile == .unavailable)
+        _ = SettingsReducer.reduce(&state, .beginProfile(newer, purpose: .refresh, deadline: 2))
+        _ = SettingsReducer.reduce(&state, .confirmProfile(read, live, now: 1))
+        #expect(state.liveProfile == .unavailable)
+        _ = SettingsReducer.reduce(&state, .confirmProfile(newer, live, now: 1))
+        #expect(state.liveProfile == live.profile)
+        _ = SettingsReducer.reduce(&state, .confirmProfile(newer, AgentStatus(), now: 1))
+        #expect(state.liveProfile == live.profile)
+
+        func confirm(_ candidate: AgentStatus, expected: MouseProfileUse) {
+            let id = UUID()
+            _ = SettingsReducer.reduce(&state, .beginProfile(id, purpose: .refresh, deadline: 4))
+            _ = SettingsReducer.reduce(&state, .confirmProfile(id, candidate, now: 3))
+            #expect(state.liveProfile == expected)
+        }
+        var config = state.config
+        config.hiddenDevices.insert(mouse.key)
+        _ = SettingsReducer.reduce(&state, .configLoaded(config))
+        confirm(live, expected: .unavailable)
+        var inactive = live
+        inactive.eventTapActive = false
+        confirm(inactive, expected: .unavailable)
+        var zero = AgentStatus(eventTapActive: true)
+        zero.profile = .noMouse
+        confirm(zero, expected: .noMouse)
+        config.paused = true
+        _ = SettingsReducer.reduce(&state, .configLoaded(config))
+        zero.profile = .paused
+        confirm(zero, expected: .paused)
+
+        _ = SettingsReducer.reduce(&state, .beginProfile(read, purpose: .refresh, deadline: 4))
+        _ = SettingsReducer.reduce(&state, .confirmProfile(read, zero, now: 4))
+        #expect(state.liveProfile == .unavailable)
+        confirm(zero, expected: .paused)
+        _ = SettingsReducer.reduce(&state, .agentQuitByUser)
+        #expect(state.liveProfile == .unavailable)
+        _ = SettingsReducer.reduce(&state, .agentObserved(isRunning: true, registration: .enabled))
+        #expect(state.liveProfile == .unavailable)
+        confirm(zero, expected: .paused)
+        #expect(state.recovery.downPolls == 0)
+    }
+
+    @Test func profileSelection() {
+        var state = makeState()
+        state.agentRunning = true
+        state.section = .buttons
+        state.selectedMouseKey = mouse.key
+        state.config.mice[mouse.key] = MouseProfile()
+        let other = DeviceInfo(kind: .mouse, vendorID: 2, productID: 3, name: "B", isApple: false, isBuiltIn: false)
+        var live = AgentStatus(eventTapActive: true, devices: [mouse, other])
+        live.profile = .multiple
+        let read = UUID()
+        _ = SettingsReducer.reduce(&state, .beginProfile(read, purpose: .refresh, deadline: 2))
+        _ = SettingsReducer.reduce(&state, .confirmProfile(read, live, now: 1))
+        #expect(state.selectedMouseKey == mouse.key)
+
+        #expect(SettingsReducer.reduce(&state, .openProfile) == [.requestProfile])
+        _ = SettingsReducer.reduce(&state, .beginProfile(read, purpose: .editor, deadline: 2))
+        _ = SettingsReducer.reduce(&state, .confirmProfile(read, live, now: 1))
+        #expect(state.selectedMouseKey == "*")
+        #expect(state.section == .buttons)
+
+        let first = UUID()
+        let latest = UUID()
+        let menu = ProfilePurpose.menu(generation: UUID(), clickedAt: 2)
+        _ = SettingsReducer.reduce(&state, .beginProfile(first, purpose: menu, deadline: 4))
+        _ = SettingsReducer.reduce(&state, .beginProfile(latest, purpose: menu, deadline: 4))
+        _ = SettingsReducer.reduce(&state, .confirmProfile(first, live, now: 3))
+        #expect(state.section == .buttons)
+        live.devices = [mouse]
+        live.profile = .device(key: mouse.key, name: mouse.name)
+        _ = SettingsReducer.reduce(&state, .confirmProfile(latest, live, now: 3))
+        #expect(state.selectedMouseKey == mouse.key)
+        #expect(state.section == .scrolling)
+    }
+
+    @Test func cancelProfileNavigation() {
+        let now = ProcessInfo.processInfo.systemUptime
+        let generation = UUID()
+        let read = UUID()
+        let menu = ProfilePurpose.menu(generation: generation, clickedAt: now - 1)
+        var confirmed = AgentStatus(eventTapActive: true, devices: [mouse])
+        confirmed.profile = .shared
+
+        for cancellation in [SettingsIntent.selectSection(.keyboard, now: now),
+                             .selectMouse(mouse.key, now: now), .profileCancelled(generation)] {
+            for claimFirst in [false, true] {
+                var state = makeState(devices: [mouse])
+                state.agentRunning = true
+                if claimFirst {
+                    _ = SettingsReducer.reduce(&state, .beginProfile(read, purpose: menu, deadline: now + 1))
+                }
+                _ = SettingsReducer.reduce(&state, cancellation)
+                let selected = state.selectedMouseKey
+                _ = SettingsReducer.reduce(&state, .confirmProfile(read, confirmed, now: now))
+                if !claimFirst, case .profileCancelled = cancellation {
+                    // With no claim, the revoked marker prevents the wake from reaching the reducer.
+                } else {
+                    _ = SettingsReducer.reduce(&state, .beginProfile(UUID(), purpose: menu, deadline: now + 1))
+                }
+                #expect(state.pendingProfile == nil)
+                #expect(state.selectedMouseKey == selected)
+                if case .selectSection = cancellation {
+                    #expect(state.section == .keyboard)
+                } else {
+                    #expect(state.section == .pointer)
+                }
+
+                let latest = ProfilePurpose.menu(generation: UUID(), clickedAt: now + 1)
+                _ = SettingsReducer.reduce(&state, .beginProfile(read, purpose: latest, deadline: now + 3))
+                _ = SettingsReducer.reduce(&state, .profileCancelled(generation))
+                _ = SettingsReducer.reduce(&state, .confirmProfile(read, confirmed, now: now + 2))
+                #expect(state.section == .scrolling)
+            }
+        }
     }
 
     @Test func setupAsksForPermissionsInOrderOnceTheAgentRuns() {

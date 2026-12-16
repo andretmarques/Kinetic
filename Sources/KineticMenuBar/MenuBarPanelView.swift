@@ -12,7 +12,9 @@ final class MenuBarPanelView: NSView {
         static let rows = 2
         static let sliderGap: CGFloat = 16
         static let sliderRowHeight: CGFloat = 46
-        static let tilesTop = padding + headerHeight + headerGap
+        static let profileTop = padding + headerHeight + gap
+        static let reasonHeight = headerHeight + gap
+        static let tilesTop = profileTop + headerHeight * 2 + reasonHeight + headerGap
     }
 
     static let size = NSSize(
@@ -28,6 +30,9 @@ final class MenuBarPanelView: NSView {
     private let healthDot = NSView()
     private let statusLabel = NSTextField(labelWithString: "")
     private let devicesLabel = NSTextField(labelWithString: "")
+    private let profileLabel = NSTextField(labelWithString: "")
+    private let profileReason = NSTextField(wrappingLabelWithString: "")
+    private let openProfile = NSButton(title: "Open active profile", target: nil, action: nil)
     private let speedTitle = NSTextField(labelWithString: "Pointer Speed")
     private let speedValue = NSTextField(labelWithString: "")
     private let speedSlider = NSSlider(value: 10, minValue: 1, maxValue: 20, target: nil, action: nil)
@@ -38,6 +43,7 @@ final class MenuBarPanelView: NSView {
     init() {
         super.init(frame: NSRect(origin: .zero, size: Self.size))
         setUpHeader()
+        setUpProfileRow()
         setUpSpeedRow()
     }
 
@@ -51,6 +57,12 @@ final class MenuBarPanelView: NSView {
         statusLabel.stringValue = model.statusText
         devicesLabel.stringValue = model.devicesText
         healthDot.layer?.backgroundColor = model.health.color.cgColor
+
+        profileLabel.stringValue = "Scrolling and buttons: \(model.profile.title)"
+        profileLabel.toolTip = profileLabel.stringValue
+        openProfile.toolTip = profileLabel.stringValue
+        profileReason.stringValue = model.profile.reason ?? ""
+        openProfile.isHidden = model.profile.key == nil
 
         if NSApp.currentEvent?.type != .leftMouseDragged {
             speedSlider.doubleValue = model.pointerSpeed
@@ -90,6 +102,39 @@ final class MenuBarPanelView: NSView {
             height: 16
         )
         addSubview(devicesLabel)
+    }
+
+    private func setUpProfileRow() {
+        let width = Self.size.width - Layout.padding * 2
+        let top = Layout.profileTop
+        profileLabel.font = statusLabel.font
+        profileLabel.lineBreakMode = .byTruncatingTail
+        profileLabel.frame = NSRect(x: Layout.padding, y: top, width: width, height: Layout.headerHeight)
+        addSubview(profileLabel)
+
+        profileReason.font = devicesLabel.font
+        profileReason.textColor = .secondaryLabelColor
+        profileReason.frame = NSRect(x: Layout.padding, y: top + Layout.headerHeight, width: width, height: Layout.reasonHeight)
+        addSubview(profileReason)
+
+        openProfile.attributedTitle = NSAttributedString(string: openProfile.title, attributes: [
+            .foregroundColor: NSColor.linkColor,
+            .font: devicesLabel.font ?? NSFont.systemFont(ofSize: NSFont.smallSystemFontSize),
+            .underlineStyle: NSUnderlineStyle.single.rawValue,
+        ])
+        openProfile.isBordered = false
+        openProfile.alignment = .left
+        openProfile.target = self
+        openProfile.action = #selector(openActiveProfile)
+        openProfile.setAccessibilityLabel(openProfile.title)
+        openProfile.frame = NSRect(x: Layout.padding, y: top + Layout.headerHeight + Layout.reasonHeight,
+                                   width: width, height: Layout.headerHeight)
+        addSubview(openProfile)
+    }
+
+    @objc private func openActiveProfile() {
+        onCommand?(.openProfile)
+        onClose?()
     }
 
     private func setUpSpeedRow() {

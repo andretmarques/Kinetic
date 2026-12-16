@@ -239,6 +239,37 @@ private final class RouterDriver {
         #expect(rules.buttonActions.isEmpty)
     }
 
+    @Test func profileMatchesRules() {
+        let b = DeviceInfo(kind: .mouse, vendorID: 2, productID: 4, name: "B", isApple: false, isBuiltIn: false)
+        let builtIn = DeviceInfo(kind: .mouse, vendorID: 3, productID: 5, name: "Built-in", isApple: true, isBuiltIn: true)
+        var config = KineticConfig()
+        config.mice["*"] = MouseProfile(buttons: ["3": .missionControl])
+        config.mice[mouse.key] = MouseProfile(scroll: ScrollSettings(reverseVertical: true), buttons: ["3": .mute])
+        let device = MouseProfileUse.device(key: mouse.key, name: mouse.name)
+        func check(_ devices: [DeviceInfo], _ use: MouseProfileUse, own: Bool = false) {
+            let rules = InputRules(config: config, devices: devices)
+            #expect(config.mouseProfileUse(devices: devices) == use)
+            #expect(config.activeMouseProfileKey(devices: devices) == (own ? mouse.key : "*"))
+            #expect(rules.reverseVertical == own)
+            #expect(rules.buttonActions[3] == (own ? .mute : .missionControl))
+        }
+        check([], .noMouse)
+        check([mouse], device, own: true)
+        check([b], .shared)
+        check([mouse, b], .multiple)
+        check([mouse, keyboard, builtIn], device, own: true)
+        config.hiddenDevices = [b.key]
+        check([mouse, b], device, own: true)
+        check([b], .noMouse)
+        config.hiddenDevices.insert(mouse.key)
+        check([mouse, b], .noMouse)
+        config.hiddenDevices = []
+        config.mice[b.key] = config.mice["*"]
+        check([mouse, b], .multiple)
+        config.mice[mouse.key] = nil
+        check([mouse], .shared)
+    }
+
     @Test func pauseDisablesTheRules() {
         var config = KineticConfig()
         config.paused = true

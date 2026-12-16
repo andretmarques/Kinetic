@@ -24,6 +24,7 @@ final class AgentController {
 
     private var observers: [NSObjectProtocol] = []
     private var statusTimer: Timer?
+    private var profileOpen: ProfileOpen?
     private var terminationSource: DispatchSourceSignal?
 
     init() {
@@ -77,6 +78,7 @@ final class AgentController {
     }
 
     private func quit() {
+        revokeProfileOpen()
         pointer.restore()
         keyMapper.restore()
         exit(EXIT_SUCCESS)
@@ -126,6 +128,7 @@ final class AgentController {
     /// AppKit can't be unloaded, and the icon setting decides whether it gets loaded at all,
     /// so changing it starts this same process over.
     private func relaunch() -> Never {
+        revokeProfileOpen()
         if let path = Bundle.main.executablePath {
             var arguments: [UnsafeMutablePointer<CChar>?] = [strdup(path), nil]
             execv(path, &arguments)
@@ -150,6 +153,8 @@ final class AgentController {
             AgentChannel.post(.statusChanged)
         case let .persist(edit):
             persist(edit)
+        case .finishMenu:
+            store.send(.menuFinished(repository.loadConfig()))
         case .renderMenu:
             menuBar?.render(MenuBarModel(state: store.state))
         case let .requestPermission(permission):
@@ -157,6 +162,8 @@ final class AgentController {
             observeStatus()
         case .openSettings:
             openSettingsApp()
+        case .openProfile:
+            openSettingsApp(showProfile: true)
         case .relaunch:
             relaunch()
         case .stop:
@@ -168,9 +175,8 @@ final class AgentController {
     }
 
     private func persist(_ edit: ConfigEdit) {
-        guard let config = try? repository.update(edit) else { return }
+        guard (try? repository.update(edit)) != nil else { return }
         AgentChannel.post(.configChanged)
-        store.send(.configLoaded(config))
     }
 
     private func observeMessages() {
@@ -182,6 +188,10 @@ final class AgentController {
         }
         observe(.statusRequested) { controller, _ in
             controller.observeStatus()
+        }
+        observe(.profileRequested) { controller, payload in
+            guard let read = AgentChannel.decode(ProfileRead.self, from: payload) else { return }
+            controller.confirmProfile(read)
         }
         observe(.permissionRequested) { controller, payload in
             if let payload, let permission = Permission(rawValue: payload) {
@@ -240,12 +250,57 @@ final class AgentController {
         }
     }
 
-    private func openSettingsApp() {
-        let enclosingApp = Bundle.main.bundleURL
+    private func confirmProfile(_ read: ProfileRead) {
+        let ready = profileOpen.flatMap { request in
+            request.isValid(for: enclosingApp, now: ProcessInfo.processInfo.systemUptime)
+                && request.isReady(in: repository.directory) ? request : nil
+        }
+        if let generation = read.generation, generation != ready?.id { return }
+        store.send(.configLoaded(repository.loadConfig()))
+        observeStatus()
+        if let digest = AgentChannel.digest(store.state.status) {
+            AgentChannel.post(.profileConfirmed, payload: AgentChannel.encode(ProfileConfirmation(id: read.id, digest: digest)))
+        }
+        if read.startup, let ready {
+            AgentChannel.post(.profileOpened, payload: AgentChannel.encode(ready))
+        }
+    }
+
+    private var enclosingApp: URL {
+        Bundle.main.bundleURL
             .deletingLastPathComponent()
             .deletingLastPathComponent()
             .deletingLastPathComponent()
             .deletingLastPathComponent()
-        SystemOpener.open(path: enclosingApp.path)
+    }
+
+    private func revokeProfileOpen() {
+        guard let request = profileOpen else { return }
+        profileOpen = nil
+        request.revoke(in: repository.directory)
+        AgentChannel.post(.profileCancelled, payload: AgentChannel.encode(request.id))
+    }
+
+    private func openSettingsApp(showProfile: Bool = false) {
+        revokeProfileOpen()
+        let bundle = enclosingApp
+        guard showProfile else {
+            SystemOpener.open(path: bundle.path)
+            return
+        }
+        let request = ProfileOpen(bundle: bundle, clickedAt: ProcessInfo.processInfo.systemUptime)
+        profileOpen = request
+        SystemOpener.open(path: bundle.path) { [weak self] in
+            guard let self, request.markReady(
+                in: repository.directory,
+                current: profileOpen?.id,
+                now: ProcessInfo.processInfo.systemUptime
+            ) else { return }
+            AgentChannel.post(.profileOpened, payload: AgentChannel.encode(request))
+        }
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(ProfileOpen.lifetime))
+            if self?.profileOpen?.id == request.id { self?.revokeProfileOpen() }
+        }
     }
 }
