@@ -37,6 +37,26 @@ import Testing
         #expect(state.config == config)
     }
 
+    @Test func deferredRelaunchAppliesAcceptedConfig() {
+        var config = KineticConfig()
+        config.showMenuBarIcon.toggle()
+        config.paused = true
+
+        for intent in [AgentIntent.configLoaded(config), .menuFinished(config)] {
+            var state = AgentState(config: KineticConfig())
+            state.tapActive = true
+            state.publishedStatus = state.status
+            #expect(AgentReducer.reduce(&state, intent) == [.relaunch])
+
+            let effects = AgentReducer.reduce(&state, .relaunchDeferred)
+            let apply = AgentEffect.applySettings(config, keyboards: [], rules: InputRules(config: config, devices: []), force: false)
+            #expect(hasApply(effects, force: false))
+            #expect(effects == [apply, .renderMenu, .publish(state.status)])
+            #expect(state.profile == .paused)
+            #expect(AgentReducer.reduce(&state, .relaunchDeferred) == [apply, .renderMenu])
+        }
+    }
+
     @Test func menuBarValuesSurviveCrossingToTheLibrary() throws {
         let model = MenuBarModel(state: AgentState(config: KineticConfig()))
         let decodedModel = try JSONDecoder().decode(MenuBarModel.self, from: JSONEncoder().encode(model))

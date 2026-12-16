@@ -19,6 +19,7 @@ final class AgentController {
     private let pointer: PointerApplier
     private let keyMapper: KeyMapper
     private let wakeMonitor = WakeMonitor()
+    private let launchShowsMenuBarIcon: Bool
     private let menuBar: MenuBarModule?
     private var removalCheck = AppRemovalCheck()
 
@@ -31,7 +32,8 @@ final class AgentController {
     init() {
         let config = repository.loadConfig()
         store = Store(initialState: AgentState(config: config))
-        menuBar = config.showMenuBarIcon ? MenuBarModule() : nil
+        launchShowsMenuBarIcon = config.showMenuBarIcon
+        menuBar = launchShowsMenuBarIcon ? MenuBarModule() : nil
         tap = EventTap(actions: actions)
         pointer = PointerApplier(directory: repository.directory)
         keyMapper = KeyMapper(directory: repository.directory)
@@ -126,10 +128,17 @@ final class AgentController {
         others.filter { kill($0, 0) == 0 }.forEach { kill($0, SIGKILL) }
     }
 
+    private var needsRelaunch: Bool {
+        store.state.config.showMenuBarIcon != launchShowsMenuBarIcon
+    }
+
     /// AppKit can't be unloaded, and the icon setting decides whether it gets loaded at all,
     /// so changing it starts this same process over.
     private func relaunch() {
-        // A new controller uses a new writer, so any request left behind is stale.
+        guard needsRelaunch else { return }
+        // execv preserves the PID. Retire the last reply before Settings can mistake it for the new agent's.
+        guard (try? repository.saveStatus(store.state.status)) != nil else { return }
+        AgentChannel.post(.statusChanged)
         _ = revokeProfileOpen()
         if let path = Bundle.main.executablePath {
             var arguments: [UnsafeMutablePointer<CChar>?] = [strdup(path), nil]
@@ -167,6 +176,7 @@ final class AgentController {
             openSettingsApp(showProfile: true)
         case .relaunch:
             relaunch()
+            store.send(.relaunchDeferred)
         case .stop:
             quit()
         case .quit:
@@ -224,6 +234,7 @@ final class AgentController {
         let timer = Timer(timeInterval: Self.statusCheckInterval, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.confirmAppRemoval()
+                self?.relaunch()
                 self?.tap.reviveIfDisabled()
                 self?.observeStatus()
             }

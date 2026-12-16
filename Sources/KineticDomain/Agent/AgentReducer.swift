@@ -50,6 +50,7 @@ public enum AgentIntent: Sendable {
     case started
     case configLoaded(KineticConfig)
     case menuFinished(KineticConfig)
+    case relaunchDeferred
     case devicesChanged([DeviceInfo])
     case reapplyRequested
     case statusObserved(accessibility: Bool, inputMonitoring: Bool, tapActive: Bool, fnLocked: Bool, secureInputOn: Bool)
@@ -86,6 +87,8 @@ public enum AgentReducer: Reducer {
             let iconChanged = config.showMenuBarIcon != state.config.showMenuBarIcon
             state.config = config
             guard !iconChanged else { return [.relaunch] }
+            fallthrough
+        case .relaunchDeferred:
             return [apply(state, force: false), .renderMenu] + publishIfChanged(&state)
 
         case let .devicesChanged(devices):

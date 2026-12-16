@@ -145,16 +145,16 @@ final class SettingsEffectHandler {
 
     private func receiveStatus() {
         discoverProfile()
-        let status = repository.loadStatus()
-        let writer = repository.hasLiveProfileWriter(status) ? status.writer : nil
-        if let writer, let pending = store.state.pendingProfile, status.requestID == pending.id {
+        var status = repository.loadStatus()
+        var writer = repository.hasLiveProfileWriter(status) ? status.writer : nil
+        if let replyingWriter = writer, let pending = store.state.pendingProfile, status.requestID == pending.id {
             let now = uptime
             guard now < pending.deadline else {
                 retireProfile(pending)
                 profileProof = nil
                 return
             }
-            profileProof = (pending.id, writer)
+            profileProof = (pending.id, replyingWriter)
             if pending.purpose == .refresh {
                 profileTimeout?.cancel()
                 store.send(.configLoaded(repository.loadConfig()))
@@ -173,6 +173,8 @@ final class SettingsEffectHandler {
                 return
             }
             retireProfile(pending)
+            status = repository.loadStatus()
+            writer = repository.hasLiveProfileWriter(status) ? status.writer : nil
         }
         if writer == nil || writer != profileProof?.writer { profileProof = nil }
         store.send(.configLoaded(repository.loadConfig()))
