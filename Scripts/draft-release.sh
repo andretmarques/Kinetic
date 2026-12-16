@@ -4,15 +4,28 @@ cd "$(dirname "$0")/.."
 source Scripts/release.sh
 
 verify_asset() {
-    jq -er --arg sha "$1" '
+    jq -er --arg sha "$1" --arg expected_digest "${2:-}" '
         ((.body // "") | split("\n") | map(rtrimstr("\r") | select(contains("<!-- kinetic-build")))) as $markers |
-        [.assets[] | select(.name == "Kinetic.dmg")] as $assets |
-        select(($markers | length) == 1 and ($assets | length) == 1) |
+        select(($markers | length) == 1) |
         ($markers[0] | capture("^<!-- kinetic-build (?<sha>[0-9a-f]{40}) (?<digest>[0-9a-f]{64}) -->$")) as $build |
+        select($build.sha == $sha and ($expected_digest == "" or $build.digest == $expected_digest)) |
+        select(.assets == null or (.assets | type) == "array") |
+        [.assets // [] | .[] | select(.name == "Kinetic.dmg")] as $assets |
+        select(($assets | length) <= 1) |
         $assets[0] |
-        select($build.sha == $sha and .state == "uploaded" and (.size | type) == "number" and .size > 0 and
-               .uploader.login == "github-actions[bot]" and .digest == ("sha256:" + $build.digest)) |
-        $build.digest
+        ("sha256:" + $build.digest) as $digest |
+        select(.state == null or .state == "starter" or .state == "uploaded") |
+        select(.size == null or ((.size | type) == "number" and
+               (.size > 0 or (.state == "starter" and .size == 0)))) |
+        select(.uploader.login == null or .uploader.login == "github-actions[bot]") |
+        select(.digest == null or .digest == $digest) |
+        if .state == "uploaded" and .size != null and .uploader.login != null and .digest != null then
+            $build.digest
+        elif $expected_digest != "" then
+            "pending"
+        else
+            empty
+        end
     '
 }
 
@@ -46,7 +59,7 @@ candidate() {
 }
 
 upload() (
-    local tag="$1" sha="$2" dmg="$3" version digest mode tag_sha notes heading title body release uploaded
+    local tag="$1" sha="$2" dmg="$3" version digest mode tag_sha notes heading title body release uploaded attempt
     version=$(version_for_tag "$tag")
     [[ "${dmg##*/}" == Kinetic.dmg && -f "$dmg" && -s "$dmg" ]] || fail "A verified Kinetic.dmg is required."
     [[ "$sha" == "$(git rev-parse HEAD)" && "$tag" == "$(check_candidate "$version")" ]] ||
@@ -81,12 +94,25 @@ upload() (
         [[ $(preflight "$tag" "$sha") == reuse ]] || fail "Draft upload failed. Inspect $tag before retrying."
         return 0
     fi
-    release=$(release_list | release_for_tag "$tag")
-    uploaded=$(verify_asset "$sha" <<<"$release") ||
-        fail "$tag has an incomplete or mismatched draft. Repair it before retrying."
-    tag_sha=$(remote_tag "$tag")
-    [[ $(jq -r '.draft' <<<"$release") == true && "$tag_sha" == "$sha" && "$uploaded" == "$digest" ]] ||
-        fail "$tag changed during upload. Inspect the release and tag."
+    # The release list can lag a successful upload. Retry reads while metadata is missing.
+    for attempt in 1 2 3 4; do
+        release=$(release_list | release_for_tag "$tag") || return
+        tag_sha=$(remote_tag "$tag") || return
+        [[ "$tag_sha" == "$sha" ]] || fail "$tag changed during upload. Inspect the release and tag."
+        if [[ "$release" != null ]]; then
+            jq -e '.draft == true' <<<"$release" >/dev/null ||
+                fail "$tag changed during upload. Inspect the release and tag."
+            uploaded=$(verify_asset "$sha" "$digest" <<<"$release") ||
+                fail "$tag has an incomplete or mismatched draft. Repair it before retrying."
+            if [[ "$uploaded" != pending ]]; then
+                return 0
+            fi
+        fi
+        if [[ "$attempt" != 4 ]]; then
+            sleep "$attempt"
+        fi
+    done
+    fail "$tag did not expose a complete draft after $attempt reads. Inspect the draft before retrying."
 )
 
 case "${1:-}" in

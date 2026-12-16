@@ -37,7 +37,19 @@ case "$*" in
     'workflow run release.yml --ref dev -f version='*) ;;
     'api --paginate --slurp repos/fixture/Kinetic/releases?per_page=100')
         [[ ! -e "$FIXTURE/api-error" ]] || { echo "API unavailable" >&2; exit 1; }
-        cat "$FIXTURE/releases.json"
+        if [[ ! -e "$FIXTURE/draft-created" ]]; then
+            cat "$FIXTURE/releases.json"
+        elif [[ -e "$FIXTURE/after-create-once.jq" ]]; then
+            jq -f "$FIXTURE/after-create-once.jq" "$FIXTURE/releases.json"
+            rm "$FIXTURE/after-create-once.jq"
+        elif [[ -e "$FIXTURE/after-create-error" ]]; then
+            echo "API unavailable after creation" >&2
+            exit 1
+        elif [[ -e "$FIXTURE/after-create.jq" ]]; then
+            jq -f "$FIXTURE/after-create.jq" "$FIXTURE/releases.json"
+        else
+            cat "$FIXTURE/releases.json"
+        fi
         ;;
     'api user') cat "$FIXTURE/user.json" ;;
     'api repos/fixture/Kinetic/releases/tags/'*)
@@ -73,6 +85,7 @@ case "$*" in
                assets: [{name: "Kinetic.dmg", state: "uploaded", size: 12,
                          digest: ("sha256:" + $digest), uploader: {login: "github-actions[bot]"}}]}]]
         ' >"$FIXTURE/releases.json"
+        touch "$FIXTURE/draft-created"
         ;;
     *) echo "unexpected gh arguments: $*" >&2; exit 1 ;;
 esac
@@ -218,7 +231,12 @@ SHIM
 
     rm "$fixture/signing-error"
     GH_TOKEN=github GITHUB_TOKEN=github Scripts/draft-release.sh package "$fixture/bin/debut" "$tag" "$dmg"
-    TAG=$tag COMMIT=$candidate RUNNER_TEMP=$fixture bash -eo pipefail "$fixture/upload"
+    echo '[[]]' >"$fixture/after-create-once.jq"
+    TAG=$tag COMMIT=$candidate RUNNER_TEMP=$fixture bash -eo pipefail "$fixture/upload" ||
+        fail "upload must verify the draft after it becomes visible"
+    [[ $(grep -c '^release create ' "$fixture/gh.log") -eq 1 ]] || fail "upload retried release creation"
+    [[ $(sed -n '/^release create /,$p' "$fixture/gh.log" | grep -c '^api --paginate ') -eq 2 ]] ||
+        fail "upload must read again after the first read hides the draft"
     [[ $(git cat-file -t "refs/tags/$tag") == tag ]] || fail "release tag must be annotated"
     [[ $(git ls-remote origin "refs/tags/$tag^{}" | cut -f1) == "$candidate" ]] ||
         fail "tag must point to the verified commit"
@@ -283,7 +301,47 @@ SHIM
     local stale_build
     stale_build=$(git rev-parse HEAD)
     GITHUB_SHA=$stale_build reject 'greater than on main' Scripts/draft-release.sh candidate alpha-2.2 "$stale_build"
+    draft_upload_reads
     echo "pass: release workflow draft"
+)
+
+draft_upload_reads() (
+    setup
+    local tag=alpha-2.0 dmg="$fixture/Kinetic.dmg" response error reads filter expected_reads
+    echo 'verified DMG' >"$dmg"
+
+    while IFS='|' read -r response error expected_reads filter; do
+        rm -f "$fixture"/{draft-created,after-create-once.jq,after-create.jq,after-create-error}
+        echo '[[]]' >"$fixture/releases.json"
+        : >"$fixture/gh.log"
+        case "$response" in
+            delayed) printf '%s\n' "$filter" >"$fixture/after-create-once.jq" ;;
+            fixed) printf '%s\n' "$filter" >"$fixture/after-create.jq" ;;
+            error) touch "$fixture/after-create-error" ;;
+        esac
+
+        if [[ -z "$error" ]]; then
+            Scripts/draft-release.sh upload "$tag" "$candidate" "$dmg" ||
+                fail "upload must verify the draft after $filter recovers"
+        else
+            reject "$error" Scripts/draft-release.sh upload "$tag" "$candidate" "$dmg"
+        fi
+        reads=$(sed -n '/^release create /,$p' "$fixture/gh.log" | grep -c '^api --paginate ')
+        [[ "$reads" == "$expected_reads" && $(grep -c '^release create ' "$fixture/gh.log") -eq 1 ]] ||
+            fail "$response $filter must make $expected_reads verification reads and one upload"
+    done <<'CASES'
+delayed||2|.[0][0].assets = []
+delayed||2|.[0][0].assets[0] |= (.state = "starter" | .size = 0 | .digest = null)
+delayed||2|.[0][0].assets[0].digest = null
+fixed|did not expose a complete draft|4|.[0][0].assets[0].digest = null
+fixed|mismatched draft|1|.[0][0] |= (.body |= sub("kinetic-build [0-9a-f]{40}"; "kinetic-build 0000000000000000000000000000000000000000") | .assets = [])
+fixed|mismatched draft|1|.[0][0].assets[0] |= (.state = null | .digest = "sha256:wrong")
+fixed|mismatched draft|1|.[0][0].assets[0] |= (.uploader.login = "wrong" | .digest = null)
+fixed|mismatched draft|1|.[0][0].assets += .[0][0].assets
+fixed|mismatched draft|1|.[0][0].assets[0] |= (.size = 0 | .digest = null)
+fixed|changed during upload|1|.[0][0].draft = "true"
+error|API unavailable after creation|1|
+CASES
 )
 
 release_json() {
