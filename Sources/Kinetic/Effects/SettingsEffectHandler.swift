@@ -308,14 +308,8 @@ final class SettingsEffectHandler {
             finishTest(id)
             return
         }
-        switch test.phase {
-        case .requested, .confirmed, .cancelling:
-            wakeTest(id)
-        case .ready:
-            confirmTest(id)
-        default:
-            break
-        }
+        if store.state.shouldWakeButtonTest(test) { wakeTest(id) }
+        else if test.phase == .ready { confirmTest(id) }
     }
 
     private func confirmTest(_ id: UUID) {

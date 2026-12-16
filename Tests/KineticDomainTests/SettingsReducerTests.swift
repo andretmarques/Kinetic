@@ -87,6 +87,23 @@ import Testing
         }
     }
 
+    @Test func cancellationStopsWakeRetriesEvenAfterLeavingButtons() throws {
+        for detach in [false, true] {
+            var state = testState()
+            let id = UUID()
+            let intent = SettingsIntent.testButton(mouse: "*", button: 3, expected: .rightClick, id: id, now: 10)
+            _ = SettingsReducer.reduce(&state, intent)
+            var reply = try #require(state.buttonTest)
+            reply.phase = .confirmed
+            _ = SettingsReducer.reduce(&state, .testChanged(reply))
+            #expect(state.shouldWakeButtonTest(reply))
+            _ = SettingsReducer.reduce(&state, detach ? .buttonsScreenDisappeared : .cancelButtonTest)
+            #expect(!state.shouldWakeButtonTest(reply))
+            reply.phase = .cancelling(armedAt: 12)
+            #expect(state.shouldWakeButtonTest(reply))
+        }
+    }
+
     @Test func buttonsPresentation() throws {
         var state = testState()
         #expect(!state.canTestButton(0))

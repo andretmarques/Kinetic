@@ -88,6 +88,14 @@ public struct SettingsState: Equatable, Sendable {
         testResultMissing ? "No result received" : buttonTest?.phase.message
     }
 
+    public func shouldWakeButtonTest(_ test: BindingTest) -> Bool {
+        switch test.phase {
+        case .cancelling: true
+        case .requested, .confirmed: buttonTestCancellationID != test.id
+        default: false
+        }
+    }
+
     public func canTestButton(_ button: Int) -> Bool {
         canUseButtonTest && !hasPendingButtonTest
             && config.isSelectableMouse(selectedMouseKey, devices: status.devices)
