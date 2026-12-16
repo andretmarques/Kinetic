@@ -38,7 +38,7 @@ public struct MenuBarModel: Codable, Equatable, Sendable {
 
     public init(state: AgentState) {
         history = state.history
-        menuError = state.menuError
+        menuError = state.menuError ?? state.configReadError
         self.profile = state.profile
         let config = state.config
         let profile = config.mouseProfile(for: state.activeMouseKey)

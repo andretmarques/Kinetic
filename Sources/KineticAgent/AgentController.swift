@@ -189,12 +189,11 @@ final class AgentController {
             let (snapshot, changed) = try repository.commit(change)
             // Reducer effects can replace this process when restoring icon visibility.
             if changed { AgentChannel.post(.configChanged) }
-            store.send(.menuFinished(snapshot.config, history: snapshot.history))
+            store.send(.menuFinished(snapshot))
         } catch {
-            let snapshot = (try? repository.loadSnapshot(quarantineCorruption: false))
-                ?? ConfigSnapshot(config: store.state.config, history: store.state.history)
+            let snapshot = try? repository.loadSnapshot(quarantineCorruption: false)
             let message = error as? RecoveryError == .stale ? "Settings changed. Try again." : "Couldn’t save. Try again."
-            store.send(.menuFinished(snapshot.config, history: snapshot.history, error: message))
+            store.send(.menuFinished(snapshot, error: message))
         }
     }
 
@@ -203,8 +202,7 @@ final class AgentController {
             let snapshot = try repository.loadSnapshot()
             store.send(.configLoaded(snapshot.config, history: snapshot.history))
         } catch {
-            guard store.state.menuError == nil else { return }
-            store.send(.menuFinished(store.state.config, history: store.state.history, error: "Couldn’t read settings. Try again."))
+            store.send(.configReadFailed("Couldn’t read settings. Try again."))
         }
     }
 

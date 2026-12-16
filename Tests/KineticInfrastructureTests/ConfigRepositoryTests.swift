@@ -76,7 +76,7 @@ import Testing
                     try settings.update(.setDeviceHidden(key: mouse.key, true))
                     let committed = try agent.commit(change).snapshot
                     if nestedLoad { store.send(.configLoaded(committed.config, history: committed.history)) }
-                    store.send(.menuFinished(committed.config, history: committed.history))
+                    store.send(.menuFinished(committed))
                 } catch {
                     Issue.record(error)
                 }
@@ -139,12 +139,12 @@ import Testing
                         let committed = try repository.commit(change).snapshot
                         #expect(!failed)
                         samples.append(peer.loadConfig())
-                        store.send(.menuFinished(committed.config, history: committed.history))
+                        store.send(.menuFinished(committed))
                     } catch {
                         #expect(failed)
                         let current = try repository.loadSnapshot()
                         samples.append(current.config)
-                        store.send(.menuFinished(current.config, history: current.history, error: "Couldn’t save. Try again."))
+                        store.send(.menuFinished(current, error: "Couldn’t save. Try again."))
                     }
                 } catch {
                     Issue.record(error)

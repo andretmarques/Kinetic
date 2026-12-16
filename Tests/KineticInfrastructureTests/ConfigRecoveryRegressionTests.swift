@@ -8,6 +8,60 @@ import KineticInfrastructure
         ConfigRepository(directory: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
     }
 
+    @Test func unavailableSettingsCannotStartOrRepairAgent() throws {
+        let repository = makeRepository()
+        defer { try? FileManager.default.removeItem(at: repository.directory) }
+        let file = repository.directory.appendingPathComponent("config.json")
+        let unsupported = Data(#"{"version":99,"agentEnabled":false}"#.utf8)
+        try unsupported.write(to: file)
+        let loaded = try? repository.loadSnapshot()
+        #expect(loaded == nil)
+        let fallback = loaded ?? ConfigSnapshot()
+        var state = SettingsState(config: fallback.config, status: AgentStatus(),
+                                  history: fallback.history, configAvailable: loaded != nil)
+
+        #expect(state.config.agentEnabled)
+        #expect(SettingsReducer.reduce(&state, .started) == [.startObserving, .loadShortcutNames])
+        for registration in [AgentRegistration.notRegistered, .enabled] {
+            for _ in 0..<4 {
+                #expect(SettingsReducer.reduce(&state, .agentObserved(isRunning: false, registration: registration)).isEmpty)
+            }
+        }
+        #expect(try Data(contentsOf: file) == unsupported)
+
+        try ConfigRepository.exportData(KineticConfig()).write(to: file)
+        let saved = try repository.commit(.edit(.setPaused(true))).snapshot
+        _ = SettingsReducer.reduce(&state, .agentObserved(isRunning: false, registration: .notRegistered))
+        #expect(SettingsReducer.reduce(&state, .configLoaded(saved.config, history: saved.history)) == [.ensureAgentRunning])
+        #expect(state.configAvailable)
+        #expect(SettingsReducer.reduce(&state, .started).contains(.ensureAgentRunning))
+        for _ in 0..<2 {
+            #expect(SettingsReducer.reduce(&state, .agentObserved(isRunning: false, registration: .enabled)).isEmpty)
+        }
+        #expect(SettingsReducer.reduce(&state, .agentObserved(isRunning: false, registration: .enabled)) ==
+                [.repairAgent(mayRelaunch: false, mayRegister: true)])
+        _ = SettingsReducer.reduce(&state, .repairFinished(didRegister: false))
+
+        try unsupported.write(to: file)
+        #expect(throws: ConfigImportError.self) { try repository.loadSnapshot() }
+        _ = SettingsReducer.reduce(&state, .failed("Save failed"))
+        _ = SettingsReducer.reduce(&state, .configReadFailed("Read failed"))
+        #expect(!state.configAvailable)
+        #expect(state.snapshot == saved)
+        #expect(state.alertMessage == "Save failed")
+        for _ in 0..<4 {
+            #expect(SettingsReducer.reduce(&state, .agentObserved(isRunning: false, registration: .enabled)).isEmpty)
+        }
+
+        _ = SettingsReducer.reduce(&state, .agentQuitByUser)
+        _ = SettingsReducer.reduce(&state, .configLoaded(saved.config, history: saved.history))
+        #expect(state.configAvailable)
+        #expect(!SettingsReducer.reduce(&state, .started).contains(.ensureAgentRunning))
+        for _ in 0..<4 {
+            #expect(SettingsReducer.reduce(&state, .agentObserved(isRunning: false, registration: .enabled)).isEmpty)
+        }
+    }
+
     @Test(arguments: [-1, 0]) func legacyImportKeepsRecovery(version: Int) throws {
         let repository = makeRepository()
         defer { try? FileManager.default.removeItem(at: repository.directory) }

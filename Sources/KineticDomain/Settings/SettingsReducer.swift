@@ -130,6 +130,10 @@ public struct SettingsState: Equatable, Sendable {
         config.agentEnabled
     }
 
+    public var allowsAutomaticAgentStart: Bool {
+        configAvailable && config.agentEnabled && !recovery.wasQuitByUser
+    }
+
     public var banner: SettingsBanner? {
         if !config.agentEnabled { return .turnedOff }
         if registration == .requiresApproval { return .needsLoginItemApproval }
@@ -149,7 +153,7 @@ public enum SettingsIntent: Sendable {
     case started
     case edit(ConfigEdit)
     case configLoaded(KineticConfig, history: HistoryControls = .init())
-    case configReadFailed(String)
+    case configReadFailed(String?)
     case committed(ConfigSnapshot, replaced: Bool)
     case statusLoaded(AgentStatus, live: Bool = false)
     case agentObserved(isRunning: Bool, registration: AgentRegistration, now: TimeInterval = ProcessInfo.processInfo.systemUptime)
@@ -219,27 +223,33 @@ public enum SettingsReducer: Reducer {
         switch intent {
         case .started:
             state.isOnboardingPresented = !state.config.onboardingDone
-            return [.startObserving, .loadShortcutNames] + (state.config.agentEnabled ? [.ensureAgentRunning] : [])
+            return [.startObserving, .loadShortcutNames] + (state.allowsAutomaticAgentStart ? [.ensureAgentRunning] : [])
 
         case let .edit(edit):
             return [.persist(edit)]
 
         case let .committed(snapshot, replaced):
             if replaced { state.selectedMouseKey = KineticConfig.allMiceKey }
+            // An explicit login item change handles registration after the commit.
+            state.configAvailable = true
             return reduce(&state, .configLoaded(snapshot.config, history: snapshot.history))
 
         case let .configLoaded(config, history):
+            let needsEnsure = !state.configAvailable && !state.agentRunning && state.registration != .enabled
             state.reportedConfigReadFailure = false
             state.configAvailable = true
             state.history = history
-            guard config != state.config else { return [] }
-            state.config = config
-            invalidateProfileIfChanged(&state)
-            reconcileSelection(&state)
-            return []
+            if config != state.config {
+                state.config = config
+                invalidateProfileIfChanged(&state)
+                reconcileSelection(&state)
+            }
+            return needsEnsure && state.allowsAutomaticAgentStart ? [.ensureAgentRunning] : []
 
         case let .configReadFailed(message):
-            guard !state.reportedConfigReadFailure, state.alertMessage == nil else { return [] }
+            state.configAvailable = false
+            state.recovery.downPolls = 0
+            guard let message, !state.reportedConfigReadFailure, state.alertMessage == nil else { return [] }
             state.reportedConfigReadFailure = true
             state.alertMessage = message
             return []
@@ -447,10 +457,7 @@ public enum SettingsReducer: Reducer {
             state.recovery = AgentRecovery()
             return []
         }
-        let isExpectedDown = !state.config.agentEnabled
-            || state.registration != .enabled
-            || state.recovery.wasQuitByUser
-        guard !isExpectedDown else {
+        guard state.allowsAutomaticAgentStart, state.registration == .enabled else {
             state.recovery.downPolls = 0
             return []
         }

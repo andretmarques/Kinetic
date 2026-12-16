@@ -21,7 +21,7 @@ import Testing
         }
         var config = state.config
         edits.forEach { $0.apply(to: &config) }
-        return AgentReducer.reduce(&state, .menuFinished(config))
+        return AgentReducer.reduce(&state, .menuFinished(ConfigSnapshot(config: config)))
     }
 
     @Test func startupForcesAFullApply() {
@@ -52,7 +52,7 @@ import Testing
         config.showMenuBarIcon.toggle()
         config.paused = true
 
-        for intent in [AgentIntent.configLoaded(config), .menuFinished(config)] {
+        for intent in [AgentIntent.configLoaded(config), .menuFinished(ConfigSnapshot(config: config))] {
             var state = AgentState(config: KineticConfig())
             state.tapActive = true
             state.publishedStatus = state.status
@@ -92,16 +92,44 @@ import Testing
         let saved = state.config
         #expect(AgentReducer.reduce(&state, .configLoaded(saved, history: history)) == [.renderMenu])
         #expect(AgentReducer.reduce(&state, .menu(.restore(action))) == [.persist(.restore(action))])
-        _ = AgentReducer.reduce(&state, .menuFinished(saved, history: history, error: "Settings changed. Try again."))
+        _ = AgentReducer.reduce(&state, .menuFinished(ConfigSnapshot(config: saved, history: history), error: "Settings changed. Try again."))
         #expect(state.config == saved && state.history == history)
         #expect(MenuBarModel(state: state).menuError == "Settings changed. Try again.")
-        _ = AgentReducer.reduce(&state, .menuFinished(saved, history: history, error: "Couldn’t save. Try again."))
+        _ = AgentReducer.reduce(&state, .menuFinished(ConfigSnapshot(config: saved, history: history), error: "Couldn’t save. Try again."))
         #expect(state.config == saved && state.history == history)
         #expect(MenuBarModel(state: state).menuError == "Couldn’t save. Try again.")
-        let completed = AgentReducer.reduce(&state, .menuFinished(saved, history: .init(revision: UUID())))
+        let completed = AgentReducer.reduce(&state, .menuFinished(ConfigSnapshot(config: saved, history: .init(revision: UUID()))))
         #expect(completed == [.renderMenu])
         #expect(MenuBarModel(state: state).menuError == nil)
         #expect(state.history.undo == nil)
+    }
+
+    @Test func readFailureClearsOnAnUnchangedSnapshotWithoutReapplyingInput() {
+        var config = KineticConfig()
+        config.paused = true
+        let revision = UUID()
+        let undo = RecoveryAction(slot: UUID(), revision: revision, kind: .edit)
+        let history = HistoryControls(revision: revision, undo: undo)
+        var state = AgentState(config: config, history: history)
+        let error = "Couldn’t read settings. Try again."
+        let failedRefresh = AgentIntent.configReadFailed(error)
+
+        #expect(AgentReducer.reduce(&state, failedRefresh) == [.renderMenu])
+        #expect(MenuBarModel(state: state).menuError == error)
+        #expect(state.config == config && state.history == history)
+        #expect(AgentReducer.reduce(&state, failedRefresh).isEmpty)
+        #expect(AgentReducer.reduce(&state, .configLoaded(config, history: history)) == [.renderMenu])
+        #expect(MenuBarModel(state: state).menuError == nil)
+
+        let saveError = "Couldn’t save. Try again."
+        let failedSave = AgentReducer.reduce(&state, .menuFinished(nil, error: saveError))
+        #expect(hasApply(failedSave, force: false))
+        #expect(failedSave.contains(.renderMenu))
+        _ = AgentReducer.reduce(&state, failedRefresh)
+        #expect(MenuBarModel(state: state).menuError == saveError)
+        _ = AgentReducer.reduce(&state, .configLoaded(config, history: history))
+        #expect(MenuBarModel(state: state).menuError == saveError)
+        #expect(state.config == config && state.history == history)
     }
 
     @Test func newDevicesApplyPublishAndScheduleARetry() {
@@ -153,12 +181,12 @@ import Testing
         let pause = AgentReducer.reduce(&state, .menu(.togglePause))
         #expect(pause == [.persist(.menu([.setPaused(true)]))])
         config.paused = true
-        check(.menuFinished(config), .paused)
+        check(.menuFinished(ConfigSnapshot(config: config)), .paused)
         #expect(AgentReducer.reduce(&state, .menu(.openProfile)).isEmpty)
         let resume = AgentReducer.reduce(&state, .menu(.togglePause))
         #expect(resume == [.persist(.menu([.setPaused(false)]))])
         config.paused = false
-        check(.menuFinished(config), .shared)
+        check(.menuFinished(ConfigSnapshot(config: config)), .shared)
         check(.statusObserved(accessibility: true, inputMonitoring: true, tapActive: true, fnLocked: false, secureInputOn: true), .shared)
         #expect(AgentReducer.reduce(&state, .menu(.openSettings)) == [.openSettings])
         let command = try JSONDecoder().decode(MenuBarCommand.self, from: JSONEncoder().encode(MenuBarCommand.openProfile))

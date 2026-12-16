@@ -2,6 +2,7 @@ public struct AgentState: Equatable, Sendable {
     public var config: KineticConfig
     public var history: HistoryControls
     public var menuError: String?
+    var configReadError: String?
     public var devices: [DeviceInfo] = []
     public var accessibilityGranted = false
     public var inputMonitoringGranted = false
@@ -52,7 +53,8 @@ public struct AgentState: Equatable, Sendable {
 public enum AgentIntent: Sendable {
     case started
     case configLoaded(KineticConfig, history: HistoryControls = .init())
-    case menuFinished(KineticConfig, history: HistoryControls = .init(), error: String? = nil)
+    case configReadFailed(String)
+    case menuFinished(ConfigSnapshot?, error: String? = nil)
     case relaunchDeferred
     case devicesChanged([DeviceInfo])
     case reapplyRequested
@@ -83,20 +85,29 @@ public enum AgentReducer: Reducer {
             return [apply(state, force: true), .renderMenu]
 
         case let .configLoaded(config, history):
+            let clearedVisibleError = state.configReadError != nil && state.menuError == nil
+            state.configReadError = nil
             if config == state.config {
-                guard history != state.history else { return [] }
+                guard history != state.history || clearedVisibleError else { return [] }
                 state.history = history
                 return [.renderMenu]
             }
             return reconcile(config, history: history, state: &state)
 
-        case let .menuFinished(config, history, error):
+        case let .configReadFailed(message):
+            guard state.configReadError != message else { return [] }
+            state.configReadError = message
+            return state.menuError == nil ? [.renderMenu] : []
+
+        case let .menuFinished(snapshot, error):
             state.menuError = error
-            if error == nil, config == state.config {
-                state.history = history
+            guard let snapshot else { return reduce(&state, .relaunchDeferred) }
+            state.configReadError = nil
+            if error == nil, snapshot.config == state.config {
+                state.history = snapshot.history
                 return [.renderMenu]
             }
-            return reconcile(config, history: history, state: &state)
+            return reconcile(snapshot.config, history: snapshot.history, state: &state)
 
         case .relaunchDeferred:
             return [apply(state, force: false), .renderMenu] + publishIfChanged(&state)

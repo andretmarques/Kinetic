@@ -33,6 +33,7 @@ final class SettingsEffectHandler {
         case .startObserving:
             startObserving()
         case .ensureAgentRunning:
+            guard store.state.allowsAutomaticAgentStart else { return }
             agent.ensureRunning()
             reportAgentState()
         case let .persist(edit):
@@ -101,6 +102,7 @@ final class SettingsEffectHandler {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(2))
                 self?.reportAgentState()
+                if self?.store.state.configAvailable == false { self?.refreshConfig() }
             }
         }
     }
@@ -226,6 +228,8 @@ final class SettingsEffectHandler {
         } catch {
             if let snapshot = try? repository.loadSnapshot(quarantineCorruption: false) {
                 store.send(.configLoaded(snapshot.config, history: snapshot.history))
+            } else {
+                store.send(.configReadFailed(nil))
             }
             let message = error as? RecoveryError == .stale
                 ? "Settings changed. Review them and try again."
@@ -245,7 +249,15 @@ final class SettingsEffectHandler {
         }
     }
 
+    private func canRepairAgent() -> Bool {
+        store.state.allowsAutomaticAgentStart && refreshConfig() && store.state.allowsAutomaticAgentStart
+    }
+
     private func repairAgent(mayRelaunch: Bool, mayRegister: Bool) {
+        guard canRepairAgent() else {
+            store.send(.repairFinished(didRegister: false))
+            return
+        }
         if mayRelaunch && agent.relaunchAppIfAllowed(onFailure: { [store] in store.send(.repairFinished(didRegister: false)) }) {
             return
         }
@@ -254,9 +266,9 @@ final class SettingsEffectHandler {
             return
         }
         Task {
-            await agent.registerAgain()
-            store.send(.repairFinished(didRegister: true))
-            reportAgentState()
+            let didRegister = await agent.registerAgain(ifAllowed: canRepairAgent)
+            store.send(.repairFinished(didRegister: didRegister))
+            if didRegister { reportAgentState() }
         }
     }
 
