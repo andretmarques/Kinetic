@@ -232,6 +232,50 @@ import Testing
         }
     }
 
+    @Test(arguments: [false, true]) func profileTakeUsesFreshDefaults(fromMenu: Bool) throws {
+        let agent = makeRepository()
+        let settings = ConfigRepository(directory: agent.directory, profileAgentPIDs: { [42] })
+        let bundle = agent.directory.appendingPathComponent("Kinetic.app")
+        let writer = UUID()
+        let nonce = UUID()
+        #expect(settings.loadConfig() == KineticConfig())
+        let request: ProfileOpen?
+        if fromMenu {
+            let click = try agent.beginProfile(for: bundle, writer: writer, now: 1)
+            #expect(try agent.markReady(click, now: 1))
+            let ready = try #require(settings.readyProfile(for: bundle, now: 1))
+            request = ready
+        } else {
+            request = nil
+        }
+
+        var status = AgentStatus(eventTapActive: true, devices: [
+            DeviceInfo(kind: .mouse, vendorID: 1, productID: 2, name: "A", isApple: false, isBuiltIn: false),
+        ])
+        status.profile = .shared
+        status.writer = writer
+        status.writerPID = 42
+        status.requestID = UUID()
+        try agent.saveStatus(status)
+        #expect(try settings.takeProfile(request, for: bundle, nonce: nonce, deadline: 2, now: 1) == nil)
+
+        status.requestID = nonce
+        status.profile = .multiple
+        try agent.saveStatus(status)
+        #expect(try settings.takeProfile(request, for: bundle, nonce: nonce, deadline: 2, now: 1) == nil)
+
+        status.profile = .shared
+        try agent.saveStatus(status)
+        let (config, confirmed) = try #require(try settings.takeProfile(request, for: bundle, nonce: nonce, deadline: 2, now: 1))
+        #expect(config == KineticConfig())
+        #expect(confirmed == status)
+        #expect(confirmed.confirmedProfile(config: config).key == "*")
+        if let request {
+            #expect(try settings.takeProfile(request, for: bundle, nonce: nonce, deadline: 2, now: 1) == nil)
+        }
+        #expect(!FileManager.default.fileExists(atPath: settings.directory.appendingPathComponent("config.json").path))
+    }
+
     @Test func writerProof() throws {
         let agent = makeRepository()
         let settings = ConfigRepository(directory: agent.directory, profileAgentPIDs: { [42] })
@@ -272,14 +316,30 @@ import Testing
         #expect(try settings.takeProfile(ready, for: bundle, nonce: nonce, deadline: 2, now: 1) == nil)
         status.profile = .multiple
         try agent.saveStatus(status)
-        try Data("{}".utf8).write(to: agent.directory.appendingPathComponent("config.json"))
+        let configURL = agent.directory.appendingPathComponent("config.json")
+        try Data("{}".utf8).write(to: configURL)
         #expect(throws: (any Error).self) {
             try settings.takeProfile(ready, for: bundle, nonce: nonce, deadline: 2, now: 1)
         }
-        try ConfigRepository.exportData(KineticConfig()).write(to: agent.directory.appendingPathComponent("config.json"))
+        #expect(throws: ConfigImportError.self) {
+            try settings.takeProfile(nil, for: bundle, nonce: nonce, deadline: 2, now: 1)
+        }
+        try FileManager.default.removeItem(at: configURL)
+        try FileManager.default.createDirectory(at: configURL, withIntermediateDirectories: false)
+        for request in [nil, ready] {
+            #expect(throws: CocoaError.self) {
+                try settings.takeProfile(request, for: bundle, nonce: nonce, deadline: 2, now: 1)
+            }
+        }
+        try FileManager.default.removeItem(at: configURL)
+        var saved = KineticConfig()
+        saved.mice["*"]?.pointer.speed = 4
+        try ConfigRepository.exportData(saved).write(to: configURL)
         let editor = try #require(try settings.takeProfile(nil, for: bundle, nonce: nonce, deadline: 2, now: 1))
+        #expect(editor.0 == saved)
         #expect(editor.1 == status)
-        #expect(try settings.takeProfile(ready, for: bundle, nonce: nonce, deadline: 2, now: 1) != nil)
+        let menu = try #require(try settings.takeProfile(ready, for: bundle, nonce: nonce, deadline: 2, now: 1))
+        #expect(menu.0 == saved)
     }
 
     @Test func profileLockFailure() throws {

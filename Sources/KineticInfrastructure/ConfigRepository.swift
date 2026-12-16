@@ -137,7 +137,12 @@ public struct ConfigRepository: Sendable {
                 guard request.ready, request.isCurrent(at: time), request == (try loadProfile(for: bundle)),
                       request.writer == status.writer else { return nil }
             }
-            let config = try Self.importConfig(from: Data(contentsOf: configURL))
+            let config: KineticConfig
+            do {
+                config = try Self.importConfig(from: Data(contentsOf: configURL))
+            } catch CocoaError.fileReadNoSuchFile {
+                config = KineticConfig()
+            }
             guard status.confirmedProfile(config: config).key != nil, hasLiveProfileWriter(status) else { return nil }
             let finished = now()
             guard finished < deadline else { return nil }
