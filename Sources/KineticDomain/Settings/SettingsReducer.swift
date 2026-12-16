@@ -61,6 +61,7 @@ public struct SettingsState: Equatable, Sendable {
     public var isOnboardingPresented = false
     public var askedPermissions: Set<Permission> = []
     public var alertMessage: String?
+    fileprivate var reportedConfigReadFailure = false
     public var highlightedButton: Int?
     public var highlightGeneration = 0
     public var detectedButtons: Set<Int> = []
@@ -148,6 +149,7 @@ public enum SettingsIntent: Sendable {
     case started
     case edit(ConfigEdit)
     case configLoaded(KineticConfig, history: HistoryControls = .init())
+    case configReadFailed(String)
     case committed(ConfigSnapshot, replaced: Bool)
     case statusLoaded(AgentStatus, live: Bool = false)
     case agentObserved(isRunning: Bool, registration: AgentRegistration, now: TimeInterval = ProcessInfo.processInfo.systemUptime)
@@ -227,12 +229,19 @@ public enum SettingsReducer: Reducer {
             return reduce(&state, .configLoaded(snapshot.config, history: snapshot.history))
 
         case let .configLoaded(config, history):
+            state.reportedConfigReadFailure = false
             state.configAvailable = true
             state.history = history
             guard config != state.config else { return [] }
             state.config = config
             invalidateProfileIfChanged(&state)
             reconcileSelection(&state)
+            return []
+
+        case let .configReadFailed(message):
+            guard !state.reportedConfigReadFailure, state.alertMessage == nil else { return [] }
+            state.reportedConfigReadFailure = true
+            state.alertMessage = message
             return []
 
         case let .statusLoaded(status, live):

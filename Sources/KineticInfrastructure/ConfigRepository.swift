@@ -51,10 +51,10 @@ public struct ConfigRepository: Sendable {
         (try? loadSnapshot().config) ?? KineticConfig()
     }
 
-    public func loadSnapshot() throws -> ConfigSnapshot {
+    public func loadSnapshot(quarantineCorruption: Bool = true) throws -> ConfigSnapshot {
         do {
             return try readDocument().snapshot
-        } catch is DecodingError {
+        } catch is DecodingError where quarantineCorruption {
             return try withExclusiveLock { try readDocumentLocked().snapshot }
         }
     }
@@ -97,7 +97,17 @@ public struct ConfigRepository: Sendable {
 
     public func commit(_ change: ConfigChange) throws -> (snapshot: ConfigSnapshot, changed: Bool) {
         try withExclusiveLock {
-            var document = try readDocumentLocked()
+            var document: Document
+            switch change {
+            case .replace, .restore:
+                do {
+                    document = try readDocument()
+                } catch is DecodingError {
+                    throw RecoveryError.stale
+                }
+            case .edit, .menu:
+                document = try readDocumentLocked()
+            }
             let prior = document.config
             var config = prior
             var kind = RecoveryKind.edit
@@ -300,8 +310,28 @@ public struct ConfigRepository: Sendable {
         guard rename(path, destination.path) == 0 else { throw CocoaError(.fileWriteUnknown) }
     }
 
+    private struct SavedConfig: Decodable {
+        let config: KineticConfig
+
+        private enum CodingKeys: String, CodingKey { case version }
+
+        init(from decoder: Decoder) throws {
+            let root = try decoder.container(keyedBy: CodingKeys.self)
+            let currentVersion = KineticConfig().version
+            if root.contains(.version) {
+                guard let version = try? root.decode(Int.self, forKey: .version) else {
+                    throw ConfigImportError.notKineticSettings
+                }
+                guard version <= currentVersion else { throw ConfigImportError.newerVersion(version) }
+            }
+            var config = try KineticConfig(from: decoder)
+            config.version = currentVersion
+            self.config = config
+        }
+    }
+
     private static func decodeSavedConfig(from data: Data) throws -> KineticConfig {
-        try JSONDecoder().decode(KineticConfig.self, from: data)
+        try JSONDecoder().decode(SavedConfig.self, from: data).config
     }
 
     private static func decodeProfileConfig(from data: Data) throws -> KineticConfig {
@@ -396,7 +426,7 @@ public struct ConfigRepository: Sendable {
     }
 
     private static func canonicalConfig(_ config: KineticConfig, matches rawSlot: Any?) throws -> Bool {
-        guard config.version == 1, let slot = rawSlot as? [String: Any],
+        guard config.version == KineticConfig().version, let slot = rawSlot as? [String: Any],
               var saved = slot["config"] as? [String: Any],
               let hiddenDevices = saved["hiddenDevices"] as? [String],
               var canonical = try JSONSerialization.jsonObject(with: encoder.encode(config)) as? [String: Any]
@@ -421,10 +451,13 @@ public struct ConfigRepository: Sendable {
         else {
             throw ConfigImportError.notKineticSettings
         }
-        guard version <= KineticConfig().version else {
+        let currentVersion = KineticConfig().version
+        guard version <= currentVersion else {
             throw ConfigImportError.newerVersion(version)
         }
-        return try JSONDecoder().decode(KineticConfig.self, from: data)
+        var config = try JSONDecoder().decode(KineticConfig.self, from: data)
+        config.version = currentVersion
+        return config
     }
 
     private static var encoder: JSONEncoder {

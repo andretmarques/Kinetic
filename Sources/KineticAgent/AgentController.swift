@@ -191,7 +191,7 @@ final class AgentController {
             if changed { AgentChannel.post(.configChanged) }
             store.send(.menuFinished(snapshot.config, history: snapshot.history))
         } catch {
-            let snapshot = (try? repository.loadSnapshot())
+            let snapshot = (try? repository.loadSnapshot(quarantineCorruption: false))
                 ?? ConfigSnapshot(config: store.state.config, history: store.state.history)
             let message = error as? RecoveryError == .stale ? "Settings changed. Try again." : "Couldn’t save. Try again."
             store.send(.menuFinished(snapshot.config, history: snapshot.history, error: message))

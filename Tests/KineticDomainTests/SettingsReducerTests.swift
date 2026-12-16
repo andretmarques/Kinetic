@@ -362,6 +362,30 @@ import Testing
         #expect(state.config == fresh)
     }
 
+    @Test func dismissedReadFailureStaysDismissedUntilSettingsLoad() {
+        var config = KineticConfig()
+        config.paused = true
+        let revision = UUID()
+        let undo = RecoveryAction(slot: UUID(), revision: revision, kind: .edit)
+        let history = HistoryControls(revision: revision, undo: undo)
+        var state = SettingsState(config: config, status: AgentStatus(), history: history)
+
+        _ = SettingsReducer.reduce(&state, .configReadFailed("Read failed"))
+        #expect(state.alertMessage == "Read failed")
+        _ = SettingsReducer.reduce(&state, .alertDismissed)
+        _ = SettingsReducer.reduce(&state, .configReadFailed("Read failed"))
+        #expect(state.alertMessage == nil)
+        #expect(state.snapshot == ConfigSnapshot(config: config, history: history))
+
+        _ = SettingsReducer.reduce(&state, .failed("Save failed"))
+        _ = SettingsReducer.reduce(&state, .configReadFailed("Read failed"))
+        #expect(state.alertMessage == "Save failed")
+        _ = SettingsReducer.reduce(&state, .alertDismissed)
+        _ = SettingsReducer.reduce(&state, .configLoaded(config, history: history))
+        _ = SettingsReducer.reduce(&state, .configReadFailed("Read failed again"))
+        #expect(state.alertMessage == "Read failed again")
+    }
+
     @Test func failedSettingsEdit() {
         var saved = KineticConfig()
         let key = mouse.key

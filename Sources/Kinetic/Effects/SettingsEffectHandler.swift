@@ -72,12 +72,14 @@ final class SettingsEffectHandler {
 
     private func startObserving() {
         observe(.configChanged) { [weak self] _, _ in
-            self?.refreshConfig()
+            _ = self?.refreshConfig()
         }
         observers.append(NotificationCenter.default.addObserver(
             forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.refreshConfig() }
+            MainActor.assumeIsolated {
+                _ = self?.refreshConfig()
+            }
         })
         observe(.statusChanged) { [weak self] _, _ in
             self?.receiveStatus()
@@ -201,15 +203,13 @@ final class SettingsEffectHandler {
     }
 
     @discardableResult
-    private func refreshConfig(reportError: Bool = true) -> Bool {
+    private func refreshConfig() -> Bool {
         do {
             let snapshot = try repository.loadSnapshot()
             store.send(.configLoaded(snapshot.config, history: snapshot.history))
             return true
         } catch {
-            if reportError, store.state.alertMessage == nil {
-                store.send(.failed("Kinetic couldn't read your settings: \(error.localizedDescription)"))
-            }
+            store.send(.configReadFailed("Kinetic couldn't read your settings: \(error.localizedDescription)"))
             return false
         }
     }
@@ -224,7 +224,9 @@ final class SettingsEffectHandler {
             if changed { AgentChannel.post(.configChanged) }
             return true
         } catch {
-            refreshConfig(reportError: false)
+            if let snapshot = try? repository.loadSnapshot(quarantineCorruption: false) {
+                store.send(.configLoaded(snapshot.config, history: snapshot.history))
+            }
             let message = error as? RecoveryError == .stale
                 ? "Settings changed. Review them and try again."
                 : "Kinetic couldn't save your settings: \(error.localizedDescription)"
