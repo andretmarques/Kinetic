@@ -111,6 +111,43 @@ import Testing
         return (state, try #require(state.buttonTest))
     }
 
+    @Test(arguments: [false, true]) func manualCancellationSurvivesLateArm(alreadyArmed: Bool) throws {
+        var (state, test) = try profileTest()
+        let id = test.id
+        test.phase = .ready
+        #expect(SettingsReducer.reduce(&state, .testChanged(test)) == [.confirmButtonTest(id)])
+        test.phase = .confirmed
+        #expect(SettingsReducer.reduce(&state, .testChanged(test)) == [.stopLearning])
+        let confirmed = test
+        test.phase = .armed(armedAt: 12)
+        if alreadyArmed { _ = SettingsReducer.reduce(&state, .testChanged(test)) }
+        #expect(SettingsReducer.reduce(&state, .cancelButtonTest) == [.cancelButtonTest(id)])
+        #expect(!state.shouldWakeButtonTest(confirmed))
+
+        func checkWaiting(_ phase: BindingTest.Phase) {
+            #expect(state.buttonTestCancellationID == id)
+            #expect(state.buttonTestCancellationMessage == "Waiting for the previous test to end. Its action may still run. Wait before pressing a mouse button.")
+            #expect(state.buttonTestAction == .rightClick && state.buttonTest?.phase == phase)
+            #expect(!state.isIdentifyingButtons && !state.canTestButton(3))
+        }
+        checkWaiting(alreadyArmed ? test.phase : .confirmed)
+        #expect(SettingsReducer.reduce(&state, .testChanged(test)).isEmpty)
+        checkWaiting(test.phase)
+        let armed = state
+        for claimed in [false, true] {
+            state = armed
+            test.phase = claimed ? .running(startedAt: 13) : .cancelling(armedAt: 12)
+            #expect(SettingsReducer.reduce(&state, .testChanged(test)).isEmpty)
+            checkWaiting(test.phase)
+            #expect(state.shouldWakeButtonTest(test) == !claimed)
+            test.phase = claimed ? .sent : .cancelled
+            #expect(SettingsReducer.reduce(&state, .testChanged(test)) == [.finishButtonTest(id), .startLearning])
+            #expect(state.buttonTestCancellationMessage == nil && state.buttonTestCancellationID == nil)
+            #expect(state.buttonTestMessage == (claimed ? "Sent" : "Cancelled"))
+            #expect(SettingsReducer.reduce(&state, .testChanged(test)).isEmpty)
+        }
+    }
+
     @Test func profileSwitchWaitsForTest() throws {
         for alreadyArmed in [true, false] {
             var (state, reply) = try profileTest()
@@ -188,6 +225,32 @@ import Testing
                 #expect(state.canTestButton(3))
             }
         }
+    }
+
+    @Test func unreadConfirmedClickBoundary() throws {
+        var (state, test) = try profileTest()
+        test.phase = .ready
+        #expect(SettingsReducer.reduce(&state, .testChanged(test)) == [.confirmButtonTest(test.id)])
+        test.phase = .confirmed
+        #expect(SettingsReducer.reduce(&state, .testChanged(test)) == [.stopLearning])
+        let early = test.deadline + BindingTest.handshake
+        let bound = early + BindingTest.armLifetime
+        #expect(state.buttonTestCancellationID == nil)
+        #expect(!state.shouldTimeOutButtonTest(test, now: early))
+        #expect(!state.shouldTimeOutButtonTest(test, now: bound - 1))
+        #expect(state.shouldTimeOutButtonTest(test, now: bound))
+        #expect(SettingsReducer.reduce(&state, .testUnavailable(test.id)) == [
+            .cancelButtonTest(test.id), .finishButtonTest(test.id), .startLearning
+        ])
+        #expect(state.buttonTestMessage == "No result received" && state.buttonTestCancellationID == nil)
+        #expect(SettingsReducer.reduce(&state, .testUnavailable(test.id)).isEmpty)
+
+        _ = SettingsReducer.reduce(&state, .selectMouse(mouse.key))
+        _ = SettingsReducer.reduce(&state, .testButton(mouse: mouse.key, button: 3, expected: .mute, id: UUID(), now: 10))
+        var mute = try #require(state.buttonTest)
+        mute.phase = .confirmed
+        _ = SettingsReducer.reduce(&state, .testChanged(mute))
+        #expect(state.shouldTimeOutButtonTest(mute, now: early))
     }
 
     @Test func profileCleanupBoundary() throws {

@@ -277,18 +277,30 @@ final class AgentController {
                 settleTest(current, as: .unavailable)
             }
         case .armed, .cancelling:
-            guard activeTest == id else { return }
-            let phase: BindingTest.Phase
-            if now >= test.deadline { phase = .expired }
-            else if case .cancelling = test.phase { phase = .cancelled }
-            else if !testTapUsable || !tap.hasPendingTest(id) { phase = .unavailable }
-            else { return }
-            if tap.retireTest(id) { settleTest(test, as: phase) }
+            Self.reconcileArm(test, activeTest: activeTest, now: now, tap: tap,
+                              usable: testTapUsable, settle: settleTest(_:as:))
         case .running:
             if activeTest == id, now >= test.deadline { stopTrackingTest(id) }
         default:
             break
         }
+    }
+
+    static func reconcileArm(
+        _ test: BindingTest, activeTest: UUID?, now: UInt64, tap: EventTap,
+        usable: @autoclosure () -> Bool, settle: (BindingTest, BindingTest.Phase) -> Void
+    ) {
+        let id = test.id
+        // A failed read can retire the arm before Settings retries cancellation.
+        if activeTest != id {
+            guard activeTest == nil, case .cancelling = test.phase else { return }
+        }
+        let phase: BindingTest.Phase
+        if now >= test.deadline { phase = .expired }
+        else if case .cancelling = test.phase { phase = .cancelled }
+        else if !usable() || !tap.hasPendingTest(id) { phase = .unavailable }
+        else { return }
+        if tap.retireTest(id) { settle(test, phase) }
     }
 
     private func trackTest(_ id: UUID) {

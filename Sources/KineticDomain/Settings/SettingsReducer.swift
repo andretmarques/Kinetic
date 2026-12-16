@@ -80,13 +80,13 @@ public struct SettingsState: Equatable, Sendable {
     private var hasPendingButtonTest: Bool { trackedButtonTest?.phase.isSettled == false }
 
     public var buttonTestCancellationMessage: String? {
-        guard hasPendingButtonTest, buttonTestAction == nil else { return nil }
+        guard hasPendingButtonTest, buttonTestCancellationID == trackedButtonTest?.id else { return nil }
         return "Waiting for the previous test to end. Its action may still run. Wait before pressing a mouse button."
     }
 
     public var isIdentifyingButtons: Bool {
         buttonsVisible && section == .buttons && isListening && !isOnboardingPresented
-            && buttonTestCancellationMessage == nil
+            && !(hasPendingButtonTest && buttonTestAction == nil)
             && !(hasPendingButtonTest && buttonTestAction?.category == .mouse && buttonTest?.phase != .requested
                  && buttonTest?.phase != .ready)
     }
@@ -104,7 +104,7 @@ public struct SettingsState: Equatable, Sendable {
     public func shouldTimeOutButtonTest(_ test: BindingTest, now: UInt64) -> Bool {
         guard trackedButtonTest == test, !test.phase.isSettled else { return false }
         var deadline = test.deadline
-        if buttonTestCancellationID == test.id, test.phase == .confirmed {
+        if test.phase == .confirmed, buttonTestCancellationID == test.id || buttonTestAction?.category == .mouse {
             // The agent may have installed an arm while mailbox reads were failing.
             deadline += min(BindingTest.armLifetime, UInt64.max - deadline)
         }

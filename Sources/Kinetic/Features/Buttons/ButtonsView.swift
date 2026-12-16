@@ -25,7 +25,7 @@ struct ButtonsView: View {
                     }
                 }
             } footer: {
-                if state.isIdentifyingButtons {
+                if state.isIdentifyingButtons, state.buttonTestCancellationMessage == nil {
                     Text("Press a remappable button to identify it without running its action.")
                         .foregroundStyle(.secondary)
                 }

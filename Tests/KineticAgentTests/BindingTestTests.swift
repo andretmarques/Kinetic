@@ -99,7 +99,7 @@ import Testing
     }
 
     enum ClaimRace: CaseIterable {
-        case cancelFirst, claimFirst, locked, unreadable, replacedConfig, invalidMailbox
+        case cancelFirst, claimFirst, recovery, locked, unreadable, replacedConfig, invalidMailbox
     }
 
     @Test(arguments: ClaimRace.allCases) func mailboxClaimOrdering(race: ClaimRace) throws {
@@ -133,7 +133,32 @@ import Testing
         }
         try #require(try repository.takeTest(confirmed, install: tap.installTest) == .rightClick)
 
-        let lock = open(directory.appendingPathComponent(".config.lock").path, O_RDWR)
+        let lockURL = directory.appendingPathComponent(".config.lock")
+        if race == .recovery {
+            var active: UUID? = pending.id
+            try FileManager.default.removeItem(at: lockURL)
+            try FileManager.default.createDirectory(at: lockURL, withIntermediateDirectories: false)
+            #expect(throws: CocoaError.self) { try repository.readTest(pending.id) }
+            #expect(throws: CocoaError.self) { try repository.requestCancellation(pending.id, writer: pending.writer) }
+            try #require(tap.retireTest(pending.id))
+            active = nil
+            tap.finishTest(pending.id)
+            try FileManager.default.removeItem(at: lockURL)
+
+            let retry = try #require(try repository.requestCancellation(pending.id, writer: pending.writer))
+            #expect(retry.phase == .cancelling(armedAt: 20))
+            let cancelling = try #require(try repository.readTest(pending.id))
+            var settlements: [BindingTest.Phase] = []
+            for _ in 0..<2 {
+                AgentController.reconcileArm(cancelling, activeTest: active, now: 20, tap: tap, usable: false) { old, phase in
+                    if (try? repository.advanceTest(old, to: phase)) == true { settlements.append(phase) }
+                }
+            }
+            #expect(!tap.hasPendingTest(pending.id))
+            #expect(settlements == [.cancelled])
+            #expect(try repository.readTest(pending.id)?.phase == .cancelled)
+        }
+        let lock = open(lockURL.path, O_RDWR)
         try #require(lock >= 0)
         defer { close(lock) }
         switch race {
@@ -150,7 +175,7 @@ import Testing
         case .invalidMailbox:
             let mailbox = directory.appendingPathComponent(".binding-test.json")
             try Data("invalid".utf8).write(to: mailbox)
-        case .claimFirst:
+        case .claimFirst, .recovery:
             break
         }
 
@@ -162,9 +187,16 @@ import Testing
             #expect(try repository.requestCancellation(pending.id, writer: pending.writer) == nil)
             #expect(down.claimed == pending.id)
             #expect(down.route == .asRight)
+            var stale = pending
+            stale.phase = .cancelling(armedAt: 20)
+            AgentController.reconcileArm(stale, activeTest: pending.id, now: 20, tap: tap, usable: true) { _, _ in
+                Issue.record("Cancelled a claimed press")
+            }
         } else {
             if race == .cancelFirst {
                 #expect(stored?.phase == .cancelling(armedAt: 20))
+            } else if race == .recovery {
+                #expect(stored?.phase == .cancelled)
             } else if race == .invalidMailbox {
                 #expect(stored == nil)
             } else {
@@ -177,6 +209,26 @@ import Testing
         let up = tap.routeButton(3, phase: .up, timestamp: 20, eventNumber: 145)
         #expect(drag.route == down.route)
         #expect(up.route == down.route)
+    }
+
+    @Test func cancellationGuards() throws {
+        let tap = EventTap(uptime: { 20 }, testUsable: { true }, recordTestClaim: { _, route in route { true } }) { _, _ in }
+        var request = test()
+        try #require(tap.installTest(request, action: .rightClick))
+        var phases: [BindingTest.Phase] = []
+        func reconcile(_ active: UUID?, at now: UInt64) {
+            AgentController.reconcileArm(request, activeTest: active, now: now, tap: tap, usable: false) { _, phase in
+                phases.append(phase)
+            }
+        }
+        reconcile(nil, at: 20)
+        request.phase = .cancelling(armedAt: 10)
+        reconcile(UUID(), at: 20)
+        #expect(phases.isEmpty)
+        #expect(tap.hasPendingTest(request.id))
+        reconcile(nil, at: request.deadline)
+        #expect(phases == [.expired])
+        #expect(!tap.hasPendingTest(request.id))
     }
 
     @Test func testCompletion() {
