@@ -129,7 +129,8 @@ final class AgentController {
     /// AppKit can't be unloaded, and the icon setting decides whether it gets loaded at all,
     /// so changing it starts this same process over.
     private func relaunch() {
-        guard revokeProfileOpen() else { return }
+        // A new controller uses a new writer, so any request left behind is stale.
+        _ = revokeProfileOpen()
         if let path = Bundle.main.executablePath {
             var arguments: [UnsafeMutablePointer<CChar>?] = [strdup(path), nil]
             execv(path, &arguments)
