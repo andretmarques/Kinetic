@@ -44,7 +44,7 @@ public struct InputRouter: Sendable {
 
     private struct HeldButton {
         let route: ButtonRoute
-        let protected: Bool
+        let protectedEventNumber: Int64?
         var orphaned = false
     }
 
@@ -88,8 +88,18 @@ public struct InputRouter: Sendable {
         return (result.route, result.command)
     }
 
+    public func claimCandidate(_ button: Int, context: InputContext, eventTime: UInt64, now: UInt64) -> BindingTest? {
+        guard let pending, pending.test.button == button, context.rules.isEnabled,
+              heldButtons[button] == nil || heldButtons[button]?.orphaned == true,
+              eventTime != 0, pending.installedAt <= eventTime, eventTime <= now, now < pending.test.deadline else {
+            return nil
+        }
+        return pending.test
+    }
+
     public mutating func routeButton(
-        _ button: Int, phase: ButtonPhase, context: InputContext, eventTime: UInt64, now: UInt64
+        _ button: Int, phase: ButtonPhase, context: InputContext, eventTime: UInt64, now: UInt64, eventNumber: Int64 = 0,
+        authorizeClaim: (BindingTest) -> Bool = { _ in true }
     ) -> (route: ButtonRoute, command: InputCommand?, claimed: UUID?) {
         guard button >= 2, button < Int.max else { return (.pass, nil, nil) }
         if let pending, now >= pending.test.deadline || !context.rules.isEnabled {
@@ -99,21 +109,26 @@ public struct InputRouter: Sendable {
         case .dragged:
             return (heldButtons[button]?.route ?? .pass, nil, nil)
         case .up:
+            // Quartz gives matching downs and ups the same event number.
+            if let original = heldButtons[button]?.protectedEventNumber, original != eventNumber {
+                return (.swallow, nil, nil)
+            }
             return (heldButtons.removeValue(forKey: button)?.route ?? .pass, nil, nil)
         case .down:
             if heldButtons[button]?.orphaned == true { heldButtons.removeValue(forKey: button) }
-            if heldButtons[button]?.protected == true { return (.swallow, nil, nil) }
-            if let pending, heldButtons[button] == nil, pending.test.button == button,
-               eventTime != 0, pending.installedAt <= eventTime, eventTime <= now {
-                self.pending = nil
-                let (route, command) = routeAction(pending.action)
-                heldButtons[button] = HeldButton(route: route, protected: true)
-                return (route, command, pending.test.id)
-            }
+            if heldButtons[button]?.protectedEventNumber != nil { return (.swallow, nil, nil) }
             var ordinary = context
             if pending != nil { ordinary.isLearning = false }
+            if let pending, claimCandidate(button, context: context, eventTime: eventTime, now: now) != nil {
+                self.pending = nil
+                if authorizeClaim(pending.test) {
+                    let (route, command) = routeAction(pending.action)
+                    heldButtons[button] = HeldButton(route: route, protectedEventNumber: eventNumber)
+                    return (route, command, pending.test.id)
+                }
+            }
             let (route, command) = decideButton(button, context: ordinary)
-            heldButtons[button] = HeldButton(route: route, protected: ordinary.isLearning)
+            heldButtons[button] = HeldButton(route: route, protectedEventNumber: ordinary.isLearning ? eventNumber : nil)
             return (route, command, nil)
         }
     }

@@ -14,6 +14,7 @@ final class SettingsEffectHandler {
     private var pollTask: Task<Void, Never>?
     private var testTask: Task<Void, Never>?
     private var pollingTest: BindingTest?
+    private var terminationReply: (() -> Void)?
     private var learnTask: Task<Void, Never>?
     private var profileTimeout: Task<Void, Never>?
     private var profileProof: (nonce: UUID, writer: UUID)?
@@ -78,6 +79,15 @@ final class SettingsEffectHandler {
         }
     }
 
+    func deferTermination(reply: @escaping () -> Void) -> Bool {
+        if terminationReply != nil { return true }
+        guard let test = pollingTest, test.phase.canCancel else { return false }
+        cancelTrackedTest()
+        guard let current = pollingTest, current.id == test.id, current.phase.canCancel else { return false }
+        terminationReply = reply
+        return true
+    }
+
     private func startObserving() {
         observe(.configChanged) { [weak self] store, _ in
             guard let self else { return }
@@ -105,7 +115,7 @@ final class SettingsEffectHandler {
             forName: NSApplication.willTerminateNotification, object: nil, queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                if let self, let id = self.pollingTest?.id { self.cancelTest(id) }
+                self?.cancelTrackedTest()
                 self?.stopLearning()
             }
         })
@@ -259,7 +269,7 @@ final class SettingsEffectHandler {
     }
 
     private func beginTest(_ test: BindingTest) {
-        guard store.state.buttonTest == test,
+        guard terminationReply == nil, store.state.buttonTest == test,
               (try? repository.beginTest(test, expected: store.state.config)) == true else {
             store.send(.testUnavailable(test.id, missingResult: false))
             return
@@ -277,16 +287,25 @@ final class SettingsEffectHandler {
 
     private func readTest(_ id: UUID) {
         guard pollingTest?.id == id, let update = try? repository.readTest(id) else { return }
+        pollingTest = update
         store.send(.testChanged(update))
+        if update.phase.isSettled { finishTest(id) }
+        else if !update.phase.canCancel { allowTermination() }
     }
 
     private func pollTest(_ id: UUID) {
+        if store.state.buttonTestCancellationID == id { cancelTest(id) }
         readTest(id)
-        guard pollingTest?.id == id, let test = store.state.buttonTest,
-              test.id == id, !test.phase.isSettled else { return }
+        guard let test = pollingTest, test.id == id else { return }
         let now = DispatchTime.now().uptimeNanoseconds
-        if now >= test.deadline, now - test.deadline >= BindingTest.handshake {
+        var deadline = test.deadline
+        if store.state.buttonTestCancellationID == id, test.phase == .confirmed {
+            // The agent may have installed an arm while mailbox reads were failing.
+            deadline += min(BindingTest.armLifetime, UInt64.max - deadline)
+        }
+        if now >= deadline, now - deadline >= BindingTest.handshake {
             store.send(.testUnavailable(id))
+            finishTest(id)
             return
         }
         switch test.phase {
@@ -301,34 +320,33 @@ final class SettingsEffectHandler {
 
     private func confirmTest(_ id: UUID) {
         let state = store.state
-        guard pollingTest?.id == id, let ready = state.buttonTest, ready.id == id, ready.phase == .ready,
+        guard state.buttonTestCancellationID != id, pollingTest?.id == id,
+              let ready = state.buttonTest, ready.id == id, ready.phase == .ready,
               state.status.writer == ready.writer, state.selectedMouseKey == ready.mouse,
               ready.assignment(in: state.config) == state.buttonTestAction,
               (try? repository.advanceTest(ready, to: .confirmed)) == true else { return }
         var confirmed = ready
         confirmed.phase = .confirmed
+        pollingTest = confirmed
         store.send(.testChanged(confirmed))
         wakeTest(id)
     }
 
+    private func cancelTrackedTest() {
+        guard let id = pollingTest?.id else { return }
+        if store.state.buttonTest?.id == id { store.send(.cancelButtonTest) }
+        else { cancelTest(id) }
+    }
+
     private func cancelTest(_ id: UUID) {
-        guard let tracked = pollingTest, tracked.id == id else { return }
-        // READY or ARMED may have replaced our first read while the two processes were racing.
-        for _ in 0..<4 {
-            guard let test = try? repository.readTest(id), test.writer == tracked.writer else { break }
-            guard test.phase.canCancel else { break }
-            let phase: BindingTest.Phase = if case let .armed(tick) = test.phase {
-                .cancelling(armedAt: tick)
-            } else {
-                .cancelled
-            }
-            if (try? repository.advanceTest(test, to: phase)) == true {
-                wakeTest(id)
-                readTest(id)
-                break
-            }
+        guard let tracked = pollingTest, tracked.id == id, tracked.phase.canCancel else { return }
+        if let cancelled = try? repository.requestCancellation(id, writer: tracked.writer) {
+            pollingTest = cancelled
+            wakeTest(id)
+            store.send(.testChanged(cancelled))
+            if cancelled.phase.isSettled { finishTest(id) }
+            else { allowTermination() }
         }
-        if store.state.buttonTest?.id != id { finishTest(id) }
     }
 
     private func finishTest(_ id: UUID) {
@@ -337,6 +355,13 @@ final class SettingsEffectHandler {
         testTask?.cancel()
         testTask = nil
         try? repository.removeTest(id, writer: test.writer)
+        allowTermination()
+    }
+
+    private func allowTermination() {
+        let reply = terminationReply
+        terminationReply = nil
+        reply?()
     }
 
     private func wakeTest(_ id: UUID) {

@@ -67,6 +67,7 @@ public struct SettingsState: Equatable, Sendable {
 
     public fileprivate(set) var buttonsVisible = false
     public fileprivate(set) var buttonTest: BindingTest?
+    public fileprivate(set) var buttonTestCancellationID: UUID?
     public fileprivate(set) var buttonTestAction: KineticAction?
     fileprivate var testResultMissing = false
 
@@ -259,6 +260,9 @@ public enum SettingsReducer: Reducer {
             state.testResultMissing = false
             effects.insert(test.phase.isSettled ? .finishButtonTest(test.id) : .cancelButtonTest(test.id), at: 0)
         }
+        for effect in effects {
+            if case let .cancelButtonTest(id) = effect { state.buttonTestCancellationID = id }
+        }
         if wasIdentifying != state.isIdentifyingButtons {
             let effect: SettingsEffect = state.isIdentifyingButtons ? .startLearning : .stopLearning
             if !effects.contains(effect) { effects.append(effect) }
@@ -378,7 +382,9 @@ public enum SettingsReducer: Reducer {
                   current.mouse == test.mouse, current.button == test.button, current.issued == test.issued,
                   current.phase.canObserve(test.phase) else { return [] }
             state.buttonTest = test
-            if test.phase == .ready { return [.confirmButtonTest(test.id)] }
+            if test.phase == .ready, state.buttonTestCancellationID != test.id {
+                return [.confirmButtonTest(test.id)]
+            }
             return test.phase.isSettled ? [.finishButtonTest(test.id)] : []
 
         case .cancelButtonTest:

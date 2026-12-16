@@ -39,7 +39,9 @@ final class AgentController {
         menuBar = launchShowsMenuBarIcon ? MenuBarModule() : nil
         let actions = ActionRunner()
         self.actions = actions
-        tap = EventTap { action, location in
+        tap = EventTap(recordTestClaim: { [repository] test, route in
+            repository.recordClaim(test, route: route)
+        }) { action, location in
             actions.runBinding(action, at: location, report: { store.send(.actionFailureChanged($0)) })
         }
         pointer = PointerApplier(directory: repository.directory)
@@ -66,8 +68,8 @@ final class AgentController {
         menuBar?.start { [weak self] command in
             self?.store.send(.menu(command))
         }
-        tap.onTestClaim = { [weak self] id, tick, command, point in
-            self?.claimTest(id, tick: tick, command: command, point: point)
+        tap.onTestClaim = { [weak self] id, command, point in
+            self?.claimTest(id, command: command, point: point)
         }
         tap.onStateChange = { [weak self] in
             Task { @MainActor in
@@ -338,23 +340,11 @@ final class AgentController {
         AgentChannel.post(.bindingTestChanged, payload: id.uuidString)
     }
 
-    private func claimTest(_ id: UUID, tick: UInt64, command: InputCommand?, point: CGPoint) {
+    private func claimTest(_ id: UUID, command: InputCommand?, point: CGPoint) {
         guard activeTest == id else { return }
-        // Settings can publish cancellation between our read and compare-and-replace.
-        for _ in 0..<2 {
-            guard let test = try? repository.readTest(id) else { break }
-            switch test.phase {
-            case .armed, .cancelling:
-                if advanceTest(test, to: .running(startedAt: tick)) {
-                    tap.finishTest(id)
-                    runTest(id, command: command, point: point)
-                    return
-                }
-            default:
-                break
-            }
-        }
-        stopTrackingTest(id)
+        notifyTest(id)
+        tap.finishTest(id)
+        runTest(id, command: command, point: point)
     }
 
     private func runTest(_ id: UUID, command: InputCommand?, point: CGPoint?) {

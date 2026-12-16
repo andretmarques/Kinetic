@@ -24,29 +24,18 @@ public struct BindingTest: Codable, Equatable, Sendable {
             }
         }
 
-        public func canAdvance(to next: Phase) -> Bool {
-            switch (self, next) {
-            case (.requested, .ready), (.ready, .confirmed), (.confirmed, .armed), (.confirmed, .running),
-                 (.armed, .cancelling), (.armed, .running), (.cancelling, .running),
-                 (.requested, .cancelled), (.ready, .cancelled), (.confirmed, .cancelled),
-                 (.armed, .cancelled), (.cancelling, .cancelled), (.armed, .expired), (.cancelling, .expired),
-                 (.running, .sent), (.running, .ignored), (.running, .failed):
-                true
-            case (_, .unavailable):
-                !isSettled
-            default:
-                false
-            }
-        }
-
         public func canObserve(_ next: Phase) -> Bool {
-            if canAdvance(to: next) { return true }
             guard !isSettled else { return false }
-            if case .running = self { return false }
             switch (self, next) {
-            case (.requested, .confirmed), (.requested, .armed), (.requested, .cancelling), (.requested, .running),
-                 (.ready, .armed), (.ready, .running), (.ready, .cancelling), (.confirmed, .cancelling):
+            case (.requested, .ready), (.requested, .confirmed),
+                 (.requested, .armed), (.requested, .running), (.requested, .cancelling),
+                 (.ready, .confirmed), (.ready, .armed), (.ready, .running), (.ready, .cancelling),
+                 (.confirmed, .armed), (.confirmed, .running), (.confirmed, .cancelling),
+                 (.armed, .running), (.armed, .cancelling),
+                 (.running, .sent), (.running, .ignored), (.running, .failed), (.running, .unavailable):
                 return true
+            case (.running, _):
+                return false
             default:
                 return next.isSettled
             }

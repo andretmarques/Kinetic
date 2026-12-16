@@ -70,6 +70,23 @@ import Testing
         }
     }
 
+    @Test func cancelledRequestNeverConfirmsAfterFailedPersistence() throws {
+        for detach in [false, true] {
+            var state = testState()
+            let id = UUID()
+            let intent = SettingsIntent.testButton(mouse: "*", button: 3, expected: .rightClick, id: id, now: 10)
+            _ = SettingsReducer.reduce(&state, intent)
+            var reply = try #require(state.buttonTest)
+            let cancellation: SettingsIntent = detach ? .buttonsScreenDisappeared : .cancelButtonTest
+            #expect(SettingsReducer.reduce(&state, cancellation).first == .cancelButtonTest(id))
+            // The first cancellation attempt failed, so the next successful read still returns ready.
+            reply.phase = .ready
+            let effects = SettingsReducer.reduce(&state, .testChanged(reply))
+            #expect(!effects.contains(.confirmButtonTest(id)))
+            #expect(state.buttonTestCancellationID == id)
+        }
+    }
+
     @Test func buttonsPresentation() throws {
         var state = testState()
         #expect(!state.canTestButton(0))

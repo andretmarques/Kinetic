@@ -25,6 +25,7 @@ struct KineticApp: App {
             RootView()
                 .environment(store)
                 .frame(minWidth: 760, minHeight: 520)
+                .onAppear { appDelegate.deferTermination = effects.deferTermination }
         }
         .windowResizability(.contentMinSize)
         .defaultSize(width: 860, height: 620)
@@ -41,6 +42,15 @@ struct KineticApp: App {
 }
 
 final class KineticAppDelegate: NSObject, NSApplicationDelegate {
+    var deferTermination: ((@escaping () -> Void) -> Bool)?
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if deferTermination?({ sender.reply(toApplicationShouldTerminate: true) }) == true {
+            return .terminateLater
+        }
+        return .terminateNow
+    }
+
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         true
     }

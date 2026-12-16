@@ -23,6 +23,69 @@ import Testing
         #expect(test.assignment(in: config) == nil)
     }
 
+    private func clickFixture(in directory: URL) throws -> (ConfigRepository, KineticConfig, AgentStatus) {
+        let repo = ConfigRepository(directory: directory, profileAgentPIDs: { [42] }, uptime: { 10 })
+        var config = KineticConfig()
+        ConfigEdit.setButtonAction(mouse: "*", button: 3, .rightClick).apply(to: &config)
+        try ConfigRepository.exportData(config).write(to: directory.appendingPathComponent("config.json"))
+        var status = AgentStatus(eventTapActive: true, accessibilityGranted: true)
+        status.writer = UUID()
+        status.writerPID = 42
+        try repo.saveStatus(status)
+        return (repo, config, status)
+    }
+
+    @Test func failedMailboxCancellationLeavesReadyReplyUnconfirmed() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let (repo, config, status) = try clickFixture(in: directory)
+        var state = SettingsState(config: config, status: status)
+        state.agentRunning = true
+        state.section = .buttons
+        _ = SettingsReducer.reduce(&state, .statusLoaded(status, live: true))
+        _ = SettingsReducer.reduce(&state, .buttonsScreenAppeared)
+        let id = UUID()
+        _ = SettingsReducer.reduce(&state, .testButton(mouse: "*", button: 3, expected: .rightClick, id: id, now: 10))
+        let test = try #require(state.buttonTest)
+        try #require(try repo.beginTest(test, expected: config))
+
+        let lock = directory.appendingPathComponent(".config.lock")
+        try FileManager.default.removeItem(at: lock)
+        try FileManager.default.createDirectory(at: lock, withIntermediateDirectories: false)
+        #expect(SettingsReducer.reduce(&state, .cancelButtonTest) == [.cancelButtonTest(id)])
+        #expect(throws: CocoaError.self) { try repo.requestCancellation(id, writer: test.writer) }
+        try FileManager.default.removeItem(at: lock)
+
+        try #require(try repo.advanceTest(test, to: .ready))
+        let ready = try #require(try repo.readTest(id))
+        #expect(!SettingsReducer.reduce(&state, .testChanged(ready)).contains(.confirmButtonTest(id)))
+        #expect(try repo.requestCancellation(id, writer: test.writer)?.phase == .cancelled)
+    }
+
+    @Test func interruptedConfigEditInvalidatesConfirmedTest() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let (repo, config, status) = try clickFixture(in: directory)
+        let writer = try #require(status.writer)
+        let configURL = directory.appendingPathComponent("config.json")
+        let bytes = try Data(contentsOf: configURL)
+        let test = BindingTest(id: UUID(), writer: writer, mouse: "*", button: 3, issued: 10)
+        try #require(try repo.beginTest(test, expected: config))
+        try #require(try repo.advanceTest(test, to: .ready))
+        let ready = try #require(try repo.readTest(test.id))
+        try #require(try repo.advanceTest(ready, to: .confirmed))
+        let confirmed = try #require(try repo.readTest(test.id))
+
+        // Replace the file as an atomic save would, leaving the old mailbox behind.
+        let replacement = directory.appendingPathComponent("replacement.json")
+        try bytes.write(to: replacement)
+        try #require(rename(replacement.path, configURL.path) == 0)
+        #expect(try repo.takeTest(confirmed) { _, _ in
+            Issue.record("Installed an arm from a replaced config")
+            return true
+        } == nil)
+    }
+
     @Test func bindingMailbox() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let repo = ConfigRepository(directory: directory, profileAgentPIDs: { [42] }, uptime: { 10 })
@@ -92,13 +155,14 @@ import Testing
             #expect(taken == (installSucceeds ? .rightClick : nil))
             if installSucceeds {
                 let armed = try #require(try repo.readTest(click.id))
-                #expect(try repo.advanceTest(armed, to: .cancelling(armedAt: 10)))
+                #expect(try repo.requestCancellation(click.id, writer: UUID()) == nil)
+                #expect(try repo.requestCancellation(click.id, writer: writer)?.phase == .cancelling(armedAt: 10))
                 #expect(try !repo.advanceTest(armed, to: .running(startedAt: 10)))
                 let cancelling = try #require(try repo.readTest(click.id))
-                #expect(try repo.advanceTest(cancelling, to: .running(startedAt: 10)))
-                #expect(try !repo.advanceTest(cancelling, to: .cancelled))
-                let running = try #require(try repo.readTest(click.id))
-                #expect(try repo.advanceTest(running, to: .sent))
+                #expect(try !repo.advanceTest(cancelling, to: .running(startedAt: 10)))
+                #expect(try repo.advanceTest(cancelling, to: .cancelled))
+                let cancelled = try #require(try repo.readTest(click.id))
+                #expect(try !repo.advanceTest(cancelled, to: .sent))
             } else {
                 #expect(try repo.readTest(click.id)?.phase == .unavailable)
             }

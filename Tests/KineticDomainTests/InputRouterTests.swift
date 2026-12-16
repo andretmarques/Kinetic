@@ -46,6 +46,25 @@ import Testing
         #expect(router.routeButton(1, phase: .down, context: context(learning: true)).route == .pass)
     }
 
+    @Test(arguments: [false, true]) func overlappingReleaseKeepsProtectedRoute(learning: Bool) {
+        var router = InputRouter()
+        let test = armedTest()
+        if !learning { #expect(router.arm(test, action: .rightClick, now: 20) == true) }
+        let down = router.routeButton(3, phase: .down, context: context(learning: learning),
+                                      eventTime: 20, now: 20, eventNumber: 145)
+        #expect(down.route == (learning ? .swallow : .asRight))
+        #expect(router.routeButton(3, phase: .down, context: context(), eventTime: 21, now: 21,
+                                   eventNumber: 146).route == .swallow)
+        #expect(router.routeButton(3, phase: .up, context: context(), eventTime: 22, now: 22,
+                                   eventNumber: 146).route == .swallow)
+        #expect(router.routeButton(3, phase: .dragged, context: context(), eventTime: 23, now: 23,
+                                   eventNumber: 145).route == down.route)
+        #expect(router.routeButton(3, phase: .up, context: context(), eventTime: 24, now: 24,
+                                   eventNumber: 145).route == down.route)
+        #expect(router.routeButton(3, phase: .up, context: context(), eventTime: 25, now: 25,
+                                   eventNumber: 145).route == .pass)
+    }
+
     private func armedTest(at tick: UInt64 = 10) -> BindingTest {
         BindingTest(id: UUID(), writer: UUID(), mouse: "*", button: 3, issued: 1, phase: .armed(armedAt: tick))
     }

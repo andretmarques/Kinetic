@@ -26,6 +26,40 @@ public struct ConfigRepository: Sendable {
     private struct TestRecord: Codable {
         var test: BindingTest
         let expected: KineticAction
+        let configRevision: ConfigRevision
+    }
+
+    private struct ConfigRevision: Codable, Equatable {
+        let device: dev_t
+        let inode: ino_t
+        let birthSeconds: Int
+        let birthNanoseconds: Int
+        let changeSeconds: Int
+        let changeNanoseconds: Int
+
+        init(_ file: stat) {
+            device = file.st_dev
+            inode = file.st_ino
+            birthSeconds = file.st_birthtimespec.tv_sec
+            birthNanoseconds = file.st_birthtimespec.tv_nsec
+            changeSeconds = file.st_ctimespec.tv_sec
+            changeNanoseconds = file.st_ctimespec.tv_nsec
+        }
+    }
+
+    private func configRevision() -> ConfigRevision? {
+        let descriptor = open(configURL.path, O_RDONLY | O_NONBLOCK)
+        guard descriptor >= 0 else { return nil }
+        defer { close(descriptor) }
+        var file = stat()
+        guard fstat(descriptor, &file) == 0, (file.st_mode & S_IFMT) == S_IFREG else { return nil }
+        return ConfigRevision(file)
+    }
+
+    private func configForTest(at revision: ConfigRevision) throws -> KineticConfig? {
+        guard configRevision() == revision else { return nil }
+        let config = try Self.decodeProfileConfig(from: Data(contentsOf: configURL))
+        return configRevision() == revision ? config : nil
     }
 
     private var testURL: URL { directory.appendingPathComponent(".binding-test.json") }
@@ -101,12 +135,8 @@ public struct ConfigRepository: Sendable {
                 default:
                     return config
                 }
-                do {
-                    try writeAtomically(record, to: testURL)
-                } catch {
-                    // A stale request must not survive a committed edit.
-                    unlink(testURL.path)
-                }
+                // The committed file revision already invalidated this request.
+                try? writeAtomically(record, to: testURL)
             }
             return config
         }
@@ -145,7 +175,7 @@ public struct ConfigRepository: Sendable {
         try withExclusiveLock {
             let time = uptime()
             guard test.phase == .requested, test.issued <= time, time < test.deadline,
-                  let config = try committedConfig(Self.decodeProfileConfig), config == expected,
+                  let revision = configRevision(), let config = try configForTest(at: revision), config == expected,
                   let action = validatedTestAction(test, config: config) else { return false }
             if let current = loadTestRecord()?.test, current.writer == test.writer, !current.phase.isSettled {
                 let deadline = current.deadline
@@ -153,7 +183,7 @@ public struct ConfigRepository: Sendable {
                     return false
                 }
             }
-            try writeAtomically(TestRecord(test: test, expected: action), to: testURL)
+            try writeAtomically(TestRecord(test: test, expected: action, configRevision: revision), to: testURL)
             return true
         }
     }
@@ -170,25 +200,53 @@ public struct ConfigRepository: Sendable {
     public func advanceTest(_ old: BindingTest, to phase: BindingTest.Phase) throws -> Bool {
         try withExclusiveLock {
             guard var record = loadTestRecord(), record.test == old, old.issued <= uptime(),
-                  old.phase.canAdvance(to: phase),
                   let status = try? readStatus(), status.writer == old.writer, hasLiveProfileWriter(status) else { return false }
             switch (old.phase, phase) {
             case (.requested, .ready), (.ready, .confirmed):
                 guard try validate(record), uptime() < old.deadline else { return false }
-            case (.confirmed, .armed), (.confirmed, .running):
-                return false // A take must resolve the assignment inside this transaction.
-            case let (.armed(tick), .cancelling(armedAt)):
-                guard tick == armedAt else { return false }
-            case let (.armed(tick), .running(startedAt)), let (.cancelling(tick), .running(startedAt)):
-                guard tick <= startedAt, startedAt < old.deadline, startedAt <= uptime() else { return false }
+            case (.armed, .expired), (.cancelling, .expired), (.cancelling, .cancelled):
+                break
             case (.running, .sent), (.running, .ignored), (.running, .failed):
                 guard uptime() < old.deadline else { return false }
-            default:
+            case (_, .unavailable) where !old.phase.isSettled:
                 break
+            default:
+                return false
             }
             record.test.phase = phase
             try writeAtomically(record, to: testURL)
             return true
+        }
+    }
+
+    public func requestCancellation(_ id: UUID, writer: UUID) throws -> BindingTest? {
+        try withExclusiveLock {
+            guard var record = loadTestRecord(), record.test.id == id, record.test.writer == writer,
+                  record.test.phase.canCancel else { return nil }
+            if case let .armed(tick) = record.test.phase {
+                record.test.phase = .cancelling(armedAt: tick)
+            } else {
+                record.test.phase = .cancelled
+            }
+            try writeAtomically(record, to: testURL)
+            return record.test
+        }
+    }
+
+    /// The tap enters without its state lock. It takes that lock only after this nonblocking file lock.
+    public func recordClaim(_ armed: BindingTest, route: (() -> Bool) -> Void) {
+        try? withExclusiveLock(nonblocking: true) {
+            guard case let .armed(tick) = armed.phase, var record = loadTestRecord(), record.test == armed,
+                  record.expected.category == .mouse,
+                  let status = try? readStatus(), status.writer == armed.writer,
+                  status.eventTapActive, status.accessibilityGranted else { return }
+            route {
+                let now = uptime()
+                guard record.test == armed, tick <= now, now < armed.deadline,
+                      configRevision() == record.configRevision else { return false }
+                record.test.phase = .running(startedAt: now)
+                return (try? writeAtomically(record, to: testURL)) != nil
+            }
         }
     }
 
@@ -199,7 +257,7 @@ public struct ConfigRepository: Sendable {
         try withExclusiveLock {
             guard var record = loadTestRecord(), record.test == confirmed, confirmed.phase == .confirmed,
                   confirmed.issued <= uptime(),
-                  let config = try committedConfig(Self.decodeProfileConfig),
+                  let config = try configForTest(at: record.configRevision),
                   let action = validatedTestAction(confirmed, config: config), action == record.expected,
                   tapUsable() else { return nil }
             let tick = uptime()
@@ -243,7 +301,7 @@ public struct ConfigRepository: Sendable {
     }
 
     private func validate(_ record: TestRecord) throws -> Bool {
-        guard let config = try committedConfig(Self.decodeProfileConfig) else { return false }
+        guard let config = try configForTest(at: record.configRevision) else { return false }
         return validatedTestAction(record.test, config: config) == record.expected
     }
 
@@ -390,13 +448,15 @@ public struct ConfigRepository: Sendable {
         return encoder
     }
 
-    private func withExclusiveLock<Result>(_ body: () throws -> Result) throws -> Result {
+    private func withExclusiveLock<Result>(
+        nonblocking: Bool = false, _ body: () throws -> Result
+    ) throws -> Result {
         let descriptor = open(lockURL.path, O_CREAT | O_RDWR, 0o644)
         guard descriptor >= 0 else {
             throw CocoaError(.fileWriteUnknown)
         }
         defer { close(descriptor) }
-        guard flock(descriptor, LOCK_EX) == 0 else { throw CocoaError(.fileWriteUnknown) }
+        guard flock(descriptor, nonblocking ? LOCK_EX | LOCK_NB : LOCK_EX) == 0 else { throw CocoaError(.fileWriteUnknown) }
         defer { flock(descriptor, LOCK_UN) }
         return try body()
     }

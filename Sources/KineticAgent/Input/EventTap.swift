@@ -4,8 +4,7 @@ import KineticDomain
 import KineticInfrastructure
 import os
 
-/// Owns the CGEventTap on its own thread, so work on the main thread can never stall input.
-/// Every decision is made by `InputRouter`; this class only translates to and from CGEvent.
+/// Owns the CGEventTap on its own thread. InputRouter owns routing and the mailbox authorizes test claims.
 final class EventTap: @unchecked Sendable {
     private struct Shared {
         var rules = InputRules()
@@ -36,18 +35,23 @@ final class EventTap: @unchecked Sendable {
     private let shared = OSAllocatedUnfairLock(initialState: Shared())
     private let uptime: @Sendable () -> UInt64
     private let testUsable: (@Sendable () -> Bool)?
+    private let recordTestClaim: @Sendable (BindingTest, (() -> Bool) -> Void) -> Void
+
+    typealias ButtonDecision = (route: ButtonRoute, command: InputCommand?, claimed: UUID?)
 
     var onStateChange: (@Sendable () -> Void)?
 
-    @MainActor var onTestClaim: (@MainActor @Sendable (UUID, UInt64, InputCommand?, CGPoint) -> Void)?
+    @MainActor var onTestClaim: (@MainActor @Sendable (UUID, InputCommand?, CGPoint) -> Void)?
 
     init(
         uptime: @escaping @Sendable () -> UInt64 = { DispatchTime.now().uptimeNanoseconds },
         testUsable: (@Sendable () -> Bool)? = nil,
+        recordTestClaim: @escaping @Sendable (BindingTest, (() -> Bool) -> Void) -> Void,
         run: @escaping @MainActor @Sendable (KineticAction, CGPoint?) -> Void
     ) {
         self.uptime = uptime
         self.testUsable = testUsable
+        self.recordTestClaim = recordTestClaim
         self.runAction = run
     }
 
@@ -208,15 +212,40 @@ final class EventTap: @unchecked Sendable {
         return Unmanaged.passUnretained(event)
     }
 
+    func routeButton(_ button: Int, phase: ButtonPhase, timestamp: UInt64, eventNumber: Int64) -> ButtonDecision {
+        @Sendable func route(_ state: inout Shared, authorize: (BindingTest) -> Bool = { _ in false }) -> ButtonDecision {
+            let result = state.router.routeButton(button, phase: phase, context: state.context, eventTime: timestamp,
+                                                  now: uptime(), eventNumber: eventNumber, authorizeClaim: authorize)
+            if let id = result.claimed { state.claimedTest = id }
+            return result
+        }
+
+        let (decision, candidate) = shared.withLock { state -> (ButtonDecision?, BindingTest?) in
+            if phase == .down, let candidate = state.router.claimCandidate(
+                button, context: state.context, eventTime: timestamp, now: uptime()
+            ) {
+                return (nil, candidate)
+            }
+            return (route(&state), nil)
+        }
+        if let decision { return decision }
+
+        var claimedDecision: ButtonDecision?
+        if let candidate {
+            recordTestClaim(candidate) { persist in
+                claimedDecision = shared.withLock { state in
+                    let usable = testUsable?() ?? state.tapIsEnabled
+                    return route(&state) { $0 == candidate && usable && persist() }
+                }
+            }
+        }
+        return claimedDecision ?? shared.withLock { route(&$0) }
+    }
+
     private func handleButton(_ event: CGEvent, phase: ButtonPhase) -> Unmanaged<CGEvent>? {
         let button = Int(event.getIntegerValueField(.mouseEventButtonNumber))
-        let (route, command, claimed, tick) = shared.withLock { state in
-            let tick = uptime()
-            let result = state.router.routeButton(button, phase: phase, context: state.context,
-                                                  eventTime: event.timestamp, now: tick)
-            if let id = result.claimed { state.claimedTest = id }
-            return (result.route, result.command, result.claimed, tick)
-        }
+        let eventNumber = event.getIntegerValueField(.mouseEventNumber)
+        let (route, command, claimed) = routeButton(button, phase: phase, timestamp: event.timestamp, eventNumber: eventNumber)
 
         switch route {
         case .pass, .swallow:
@@ -233,7 +262,7 @@ final class EventTap: @unchecked Sendable {
         }
         let point = event.location
         if let claimed {
-            DispatchQueue.main.async { [self] in onTestClaim?(claimed, tick, command, point) }
+            DispatchQueue.main.async { [self] in onTestClaim?(claimed, command, point) }
         } else {
             perform(command, location: point)
         }

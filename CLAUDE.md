@@ -22,7 +22,7 @@ A macOS 26 app that makes a PC mouse and keyboard feel native on the Mac ([READM
 
 The background agent owns action outcomes because it observes event dispatch and system tool exits. See [ActionOutcome](Sources/KineticDomain/Models/ActionOutcome.swift) for the result contract. Settings reads the current failure from the agent status and shows it only while the writer is confirmed live. Profile navigation also checks that the reported profile matches the saved settings.
 
-Buttons tests use the saved assignment for the row shown in Settings, even when the live profile differs. A transient request identifies the row and writer. The agent checks the saved assignment before dispatch and reports the result separately from ordinary action failures. A click test waits up to 10 seconds and uses the physical press's points. The input router keeps a claimed press on the same route through release, even after cancellation or a settings change.
+Buttons tests use the saved assignment for the row shown in Settings, even when the live profile differs. A transient request identifies the row and writer. The agent checks the saved assignment before dispatch and reports the result separately from ordinary action failures. A click test waits up to 10 seconds and uses the physical press's points. Before routing the press, the tap records the claim in the mailbox against the same saved config revision. The press follows the live rules if the mailbox cannot grant the claim. After a successful claim, the router uses the original down's event number to match its release, even after cancellation or a settings change.
 
 ## Commands
 
