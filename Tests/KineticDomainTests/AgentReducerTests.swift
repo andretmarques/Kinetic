@@ -98,7 +98,8 @@ import Testing
         _ = AgentReducer.reduce(&state, .menuFinished(saved, history: history, error: "Couldn’t save. Try again."))
         #expect(state.config == saved && state.history == history)
         #expect(MenuBarModel(state: state).menuError == "Couldn’t save. Try again.")
-        _ = AgentReducer.reduce(&state, .menuFinished(saved, history: .init(revision: UUID())))
+        let completed = AgentReducer.reduce(&state, .menuFinished(saved, history: .init(revision: UUID())))
+        #expect(completed == [.renderMenu])
         #expect(MenuBarModel(state: state).menuError == nil)
         #expect(state.history.undo == nil)
     }

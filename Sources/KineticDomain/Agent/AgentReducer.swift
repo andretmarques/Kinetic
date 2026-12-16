@@ -92,6 +92,10 @@ public enum AgentReducer: Reducer {
 
         case let .menuFinished(config, history, error):
             state.menuError = error
+            if error == nil, config == state.config {
+                state.history = history
+                return [.renderMenu]
+            }
             return reconcile(config, history: history, state: &state)
 
         case .relaunchDeferred:
