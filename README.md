@@ -52,7 +52,7 @@ Switching to a Mac shouldn't mean buying a new mouse and keyboard, or relearning
 | The key beside the space bar being the one you reach for | That's Alt, but a Mac expects ⌘ there | Swap Alt and Win, and ⌘ sits where a Mac keyboard has it |
 | Media and brightness on the top row | F-keys that do little or nothing | Brightness, Mission Control, Spotlight, media and volume |
 
-**It's a safe thing to try.** There are no drivers to install. Your trackpad and your Mac's built-in key layout stay as they are. Pause Kinetic at any time and your mouse and keyboard go straight back to how macOS had them.
+There are no drivers to install. Your trackpad and your Mac's built-in key layout stay as they are. Pause Kinetic to stop its mouse changes and remove its confirmed keyboard mappings.
 
 **The one habit to change:** Kinetic doesn't move Ctrl. On a Mac, most shortcuts use ⌘ instead of Ctrl, so with the swap on, your thumb does the work:
 
@@ -110,7 +110,7 @@ The **Editing** picker selects which mouse settings you change. **Scrolling** an
 
 ### Keyboard
 
-Each external keyboard gets its own switches:
+Each external keyboard model gets its own switches:
 
 - **Use Mac layout** swaps Alt and Win.
 - **Mac-style F-keys** turns on the top row actions below.
@@ -121,15 +121,20 @@ Each external keyboard gets its own switches:
 
 Click any key in the grid to give it a different action. F-key settings apply to every keyboard, including Fn+F-keys on your Mac's own, because macOS doesn't say which keyboard a key came from.
 
+For remaps applied directly to a keyboard, an existing mapping for the same key takes precedence. The Alt and Win swap can apply to some keys while others keep their existing mappings. Kinetic can add a mapping once its key is free, such as after a reconnect that resets the keyboard’s map. If macOS cannot report the current mappings, Kinetic leaves them alone.
+
+Pausing, hiding a keyboard or quitting removes only Kinetic’s confirmed mappings that still match the keyboard’s current map. Unverified changes and mappings left by older versions can stay until the keyboard resets or the Mac restarts.
+
 **Need a real F5?** A PC keyboard's Fn key never reaches macOS, so hold **Right Control** to get the other mode, or choose a different key under **Hold for the other mode**. Double-tap that key to flip the mode until you double-tap it again, pause Kinetic, or the Mac-F-key keyboard disconnects. You can also make standard F1–F12 the default under **F-keys do**.
 
 ### General
 
 - **Keep Kinetic on** starts it at login.
-- **Pause all changes** puts everything back to macOS's behaviour until you turn it off.
+- **Pause all changes** suspends Kinetic's mouse and keyboard changes until you turn it off.
 - **Show menu bar icon** adds a panel with quick switches for Kinetic, reverse scroll, acceleration and F-keys, plus a pointer speed slider. **Open active profile** in the panel opens Settings to that profile in **Scrolling**. The **Settings** tile opens the window as usual. Turn the icon off to use the least memory.
 - **Devices** lists what's connected. Some keyboards, mice and wireless receivers report themselves as both, so turn off whichever one yours isn't.
 - **Export** and **Import** move your settings to another Mac, **Reset to Defaults** clears them, and **Show setup again** reruns the setup.
+- **Updates** checks GitHub when Settings opens if a check is due, then once a day while the window stays open. Use **Check for Updates** to check again while Settings is open. If the installed version is **Unknown**, Settings disables update checks. When an update is available, the badge beside **General** takes you to its version and **View Release on GitHub**, which opens that release’s page.
 
 ## Run it locally
 

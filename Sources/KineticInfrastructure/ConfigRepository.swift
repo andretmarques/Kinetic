@@ -152,7 +152,7 @@ public struct ConfigRepository: Sendable {
 
     public func saveStatus(_ status: AgentStatus) throws {
         try withExclusiveLock {
-            try writeAtomically(status, to: statusURL)
+            try Self.writeAtomically(status, to: statusURL)
         }
     }
 
@@ -161,7 +161,7 @@ public struct ConfigRepository: Sendable {
         try withExclusiveLock {
             guard status.requestID == nil, status.writer == nil, status.writerPID == nil,
                   try committedConfig(Self.decodeSavedConfig)?.showMenuBarIcon == target else { return false }
-            try writeAtomically(status, to: statusURL)
+            try Self.writeAtomically(status, to: statusURL)
             return true
         }
     }
@@ -317,7 +317,7 @@ public struct ConfigRepository: Sendable {
             try removeProfile()
             let request = ProfileOpen(id: UUID(), bundle: bundle.resolvingSymlinksInPath().standardizedFileURL.path,
                                       writer: writer, clickedAt: now, ready: false)
-            try writeAtomically(request, to: profileURL)
+            try Self.writeAtomically(request, to: profileURL)
             return request
         }
     }
@@ -327,7 +327,7 @@ public struct ConfigRepository: Sendable {
             guard !request.ready, try loadProfile() == request, request.isCurrent(at: now()) else { return false }
             var ready = request
             ready.ready = true
-            try writeAtomically(ready, to: profileURL)
+            try Self.writeAtomically(ready, to: profileURL)
             return true
         }
     }
@@ -394,8 +394,8 @@ public struct ConfigRepository: Sendable {
         throw CocoaError(.fileWriteUnknown)
     }
 
-    private func writeAtomically(_ value: some Encodable, to destination: URL) throws {
-        var temporary = Array(directory.appendingPathComponent(".kinetic.XXXXXX").path.utf8CString)
+    static func writeAtomically(_ value: some Encodable, to destination: URL) throws {
+        var temporary = Array(destination.deletingLastPathComponent().appendingPathComponent(".kinetic.XXXXXX").path.utf8CString)
         let descriptor = mkstemp(&temporary)
         guard descriptor >= 0 else { throw CocoaError(.fileWriteUnknown) }
         let path = String(decoding: temporary.dropLast().map(UInt8.init(bitPattern:)), as: UTF8.self)

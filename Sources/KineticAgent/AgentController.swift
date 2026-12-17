@@ -78,7 +78,15 @@ final class AgentController {
             }
         }
         deviceMonitor.onChange = { [weak self] devices in
-            self?.store.send(.devicesChanged(devices))
+            guard let self else { return }
+            guard devices == store.state.devices else {
+                store.send(.devicesChanged(devices))
+                return
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.reapplyDelay) { [weak self] in
+                guard let self else { return }
+                keyMapper.refresh(store.state)
+            }
         }
 
         observeMessages()
