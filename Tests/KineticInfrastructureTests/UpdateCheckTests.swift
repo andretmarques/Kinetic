@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Testing
 @testable import KineticInfrastructure
@@ -98,6 +99,55 @@ import Testing
         #expect(empty == nil)
         let result = try await check("beta-2", invalid + [release("beta-3")])
         #expect(result?.tag == "beta-3")
+    }
+
+    @Test func downloadDigest() async throws {
+        let hex = String(repeating: "a", count: 64)
+        let malformed: [String?] = [nil, "", "sha256:", "sha256:" + String(repeating: "a", count: 63),
+                                    "sha256:" + String(repeating: "A", count: 64), "md5:" + hex,
+                                    "sha256:" + hex + "a", "sha256:" + String(repeating: "g", count: 64)]
+        for digest in malformed {
+            var record = release("beta-2")
+            record["assets"] = [asset(digest: digest)]
+            let result = try await check("beta-1", [record])
+            #expect(result == nil, "Accepted \(digest ?? "no digest")")
+        }
+
+        let result = try #require(try await check("beta-1", [release("beta-2")]))
+        #expect(result.digest == hex)
+        #expect(result.download.absoluteString
+            == "https://github.com/andretmarques/Kinetic/releases/download/beta-2/Kinetic.dmg")
+        #expect(result.version == "beta-2")
+        let stable = try #require(try await check("1.2.0", [release("v1.2.3")]))
+        #expect(stable.version == "1.2.3")
+    }
+
+    @Test func downloadChecksBytes() async throws {
+        let bytes = Data("dmg".utf8)
+        let digest = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+        let folder = FileManager.default.temporaryDirectory.appending(path: "UpdateCheckTests-\(UUID())")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+
+        for (status, expected) in [(200, digest), (200, String(repeating: "0", count: 64)), (404, digest)] {
+            let recorder = RequestRecorder()
+            let client = UpdateCheck(load: { _ in throw URLError(.badURL) }, fetch: { request in
+                _ = await recorder.record(request)
+                return (bytes, Self.response(for: request, status: status))
+            })
+            let release = UpdateCheck.Release(tag: "beta-2", url: folder, digest: expected)
+            let file = folder.appending(path: "\(UUID()).dmg")
+            if status == 200, expected == digest {
+                try await client.download(release, to: file)
+                #expect(try Data(contentsOf: file) == bytes)
+            } else {
+                await #expect(throws: (any Error).self) { try await client.download(release, to: file) }
+                #expect(!FileManager.default.fileExists(atPath: file.path))
+            }
+            let requests = await recorder.requests
+            #expect(requests.map(\.url) == [release.download])
+            #expect(requests.first?.value(forHTTPHeaderField: "User-Agent") == "Kinetic")
+        }
     }
 
     @Test func exactPage() async throws {
@@ -762,8 +812,13 @@ import Testing
         ]
     }
 
-    private func asset(name: String = "Kinetic.dmg", state: String = "uploaded", size: Any = 1) -> [String: Any] {
-        ["name": name, "state": state, "size": size]
+    private func asset(
+        name: String = "Kinetic.dmg", state: String = "uploaded", size: Any = 1,
+        digest: String? = "sha256:" + String(repeating: "a", count: 64)
+    ) -> [String: Any] {
+        var fields: [String: Any] = ["name": name, "state": state, "size": size]
+        fields["digest"] = digest
+        return fields
     }
 
     private static func response(

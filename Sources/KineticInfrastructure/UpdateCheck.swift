@@ -1,14 +1,20 @@
+import CryptoKit
 import Foundation
 
 public struct UpdateCheck: Sendable {
     public struct Release: Sendable {
         public let tag: String
         public let url: URL
+        public let digest: String
+        public var version: String { tag.hasPrefix("v") ? String(tag.dropFirst()) : tag }
+        public var download: URL { URL(string: "\(UpdateCheck.downloads)\(tag)/Kinetic.dmg")! }
     }
 
     private static let releasesAPI = "https://api.github.com/repos/andretmarques/Kinetic/releases"
     private static let releasePage = "https://github.com/andretmarques/Kinetic/releases/tag/"
+    private static let downloads = "https://github.com/andretmarques/Kinetic/releases/download/"
     private let load: @Sendable (URLRequest) async throws -> (Data, URLResponse)
+    private let fetch: @Sendable (URLRequest) async throws -> (Data, URLResponse)
 
     public init() {
         let config = URLSessionConfiguration.ephemeral
@@ -18,13 +24,28 @@ public struct UpdateCheck: Sendable {
         config.urlCache = nil
         config.timeoutIntervalForRequest = 30
         let session = URLSession(configuration: config)
-        self.init { request in
-            try await session.data(for: request, delegate: NoRedirects())
-        }
+        // Release assets redirect to a CDN, so downloads follow redirects. ATS keeps them on HTTPS.
+        self.init(load: { try await session.data(for: $0, delegate: NoRedirects()) },
+                  fetch: { try await session.data(for: $0) })
     }
 
-    init(load: @escaping @Sendable (URLRequest) async throws -> (Data, URLResponse)) {
+    init(load: @escaping @Sendable (URLRequest) async throws -> (Data, URLResponse),
+         fetch: @escaping @Sendable (URLRequest) async throws -> (Data, URLResponse) = { _ in
+             throw CheckError.invalidResponse
+         }) {
         self.load = load
+        self.fetch = fetch
+    }
+
+    /// Writes the release's DMG only when it matches the digest GitHub recorded at upload.
+    public func download(_ release: Release, to file: URL) async throws {
+        var request = URLRequest(url: release.download)
+        request.setValue("Kinetic", forHTTPHeaderField: "User-Agent")
+        let (data, response) = try await fetch(request)
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw CheckError.invalidResponse }
+        let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        guard digest == release.digest else { throw CheckError.digestMismatch }
+        try data.write(to: file, options: .atomic)
     }
 
     public func check(installed: String) async throws -> Release? {
@@ -56,13 +77,13 @@ public struct UpdateCheck: Sendable {
                       version.channel >= installed.channel, version > installed,
                       version.channel != .stable || record.prerelease == false,
                       !record.draft, !record.publishedAt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                      record.assets.contains(where: { $0.value?.isDownload == true }),
+                      let digest = record.assets.lazy.compactMap({ $0.value?.sha256 }).first,
                       record.htmlURL.utf8.elementsEqual(page.utf8), let url = URL(string: page)
                 else { continue }
                 if let best, version < best.version || (version == best.version && record.tag >= best.release.tag) {
                     continue
                 }
-                best = (version, Release(tag: record.tag, url: url))
+                best = (version, Release(tag: record.tag, url: url, digest: digest))
             }
 
             let link = response.value(forHTTPHeaderField: "Link")
@@ -82,7 +103,7 @@ public struct UpdateCheck: Sendable {
     }
 
     private enum CheckError: Error {
-        case invalidVersion, invalidResponse
+        case invalidVersion, invalidResponse, digestMismatch
     }
 
     private struct Element<Value: Decodable>: Decodable {
@@ -123,9 +144,16 @@ public struct UpdateCheck: Sendable {
         let name: String
         let state: String
         let size: Int
+        let digest: String?
 
-        var isDownload: Bool {
-            name.utf8.elementsEqual("Kinetic.dmg".utf8) && state == "uploaded" && size > 0
+        /// The hex digest, when this is the downloadable DMG.
+        var sha256: String? {
+            guard name.utf8.elementsEqual("Kinetic.dmg".utf8), state == "uploaded", size > 0,
+                  let digest, digest.hasPrefix("sha256:") else { return nil }
+            let hex = digest.utf8.dropFirst(7)
+            guard hex.count == 64, hex.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) })
+            else { return nil }
+            return String(digest.dropFirst(7))
         }
     }
 
