@@ -5,6 +5,7 @@ public struct AgentStatus: Codable, Equatable, Sendable {
     public var writer: UUID?
     public var writerPID: Int32?
     public var profile: MouseProfileUse? = nil
+    public var actionFailure: ActionFailure? = nil
     public var eventTapActive: Bool
     public var accessibilityGranted: Bool
     public var inputMonitoringGranted: Bool

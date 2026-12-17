@@ -22,6 +22,10 @@ A macOS 26 app that makes a PC mouse and keyboard feel native on the Mac ([READM
 
 The agent’s [keyboard mapper](Sources/KineticInfrastructure/KeyMapper.swift) handles all of Kinetic’s per-service HID key map writes on one queue. The `keyboard-claims.json` file beside the config tracks ownership by service for the current macOS boot. Before changing a service’s map, the mapper clears its confirmed claims on disk and marks proposed mappings as pending. If it skips the write or the service rejects it, the mapper saves only prior claims that still match. After an accepted write, it confirms additions only when the same service returns the exact target map. If verification or the final save fails, cleanup leaves uncertain rows alone because another tool may have recreated them.
 
+## Action results
+
+The background agent owns action outcomes because it observes event dispatch and system tool exits. See [ActionOutcome](Sources/KineticDomain/Models/ActionOutcome.swift) for the result contract. Settings reads the current failure from the agent status and shows it only while the writer is confirmed live. Profile navigation also checks that the reported profile matches the saved settings.
+
 ## Commands
 
 - Test: `swift test`. On a Mac with Command Line Tools and no Xcode, the macro plugins are not found, so run `SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.sdk swift test -Xswiftc -plugin-path -Xswiftc /Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/testing`.

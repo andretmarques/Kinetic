@@ -25,6 +25,11 @@ let package = Package(
             dependencies: ["KineticDomain", "KineticInfrastructure"],
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
+        .testTarget(
+            name: "KineticAgentTests",
+            dependencies: ["KineticAgent", "KineticDomain"],
+            swiftSettings: [.swiftLanguageMode(.v5)]
+        ),
         .testTarget(name: "KineticDomainTests", dependencies: ["KineticDomain"]),
         .testTarget(name: "KineticInfrastructureTests", dependencies: ["KineticInfrastructure"]),
     ]

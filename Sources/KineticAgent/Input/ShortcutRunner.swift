@@ -1,41 +1,53 @@
 import Foundation
+import KineticDomain
+import os
 
 /// Runs Shortcuts.app shortcuts one at a time, so a stuck one can't pile up threads and processes.
 final class ShortcutRunner: @unchecked Sendable {
-    private static let timeout: TimeInterval = 60
-
     private let queue = DispatchQueue(label: "kinetic.shortcuts", qos: .userInitiated)
+    private let executable: URL
+    private let timeout: TimeInterval
 
-    func run(_ name: String) {
-        queue.async {
+    init(executable: URL = URL(fileURLWithPath: "/usr/bin/shortcuts"), timeout: TimeInterval = 60) {
+        self.executable = executable
+        self.timeout = timeout
+    }
+
+    func run(_ name: String, completion: @escaping @MainActor @Sendable (ActionOutcome) -> Void) {
+        queue.async { [executable, timeout] in
             let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/usr/bin/shortcuts")
+            process.executableURL = executable
             process.arguments = ["run", name]
             process.standardOutput = FileHandle.nullDevice
             process.standardError = FileHandle.nullDevice
-            guard (try? process.run()) != nil else {
-                Self.beep()
+            do {
+                try process.run()
+            } catch {
+                DispatchQueue.main.async { completion(.failed(.shortcutLaunchFailed)) }
                 return
             }
 
+            let timedOut = OSAllocatedUnfairLock(initialState: false)
             let terminator = DispatchWorkItem {
-                if process.isRunning {
+                timedOut.withLock { expired in
+                    guard process.isRunning else { return }
+                    expired = true
+                    DispatchQueue.main.async { completion(.failed(.shortcutTimedOut)) }
                     process.terminate()
                 }
             }
-            DispatchQueue.global().asyncAfter(deadline: .now() + Self.timeout, execute: terminator)
+            DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: terminator)
             process.waitUntilExit()
             terminator.cancel()
 
-            if process.terminationStatus != 0 {
-                Self.beep()
+            guard !timedOut.withLock({ $0 }) else { return }
+            let outcome: ActionOutcome
+            if process.terminationReason == .exit && process.terminationStatus == 0 {
+                outcome = .sent
+            } else {
+                outcome = .failed(.shortcutFailed)
             }
-        }
-    }
-
-    private static func beep() {
-        DispatchQueue.main.async {
-            SystemBeep.play()
+            DispatchQueue.main.async { completion(outcome) }
         }
     }
 }

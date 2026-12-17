@@ -1,4 +1,3 @@
-import CoreGraphics
 import Foundation
 import KineticDomain
 
@@ -24,44 +23,16 @@ final class SymbolicHotkeys {
         }
     }
 
-    private static let cacheLifetime: TimeInterval = 30
-    private static let doubleTapDelay: TimeInterval = 0.08
+    private let readEntries: () -> [String: Any]
 
-    private var cache: [Int: SymbolicHotkeyBinding] = [:]
-    private var cachedAt = Date.distantPast
-
-    /// Returns false when there's nothing to send, so the caller can try something else.
-    /// A `.disabled` entry suppresses only the default combo; callers using `fire(...) || fallback` still run the fallback.
-    @discardableResult
-    func fire(_ hotkey: Hotkey, fallback: KeyCombo?) -> Bool {
-        if Date.now.timeIntervalSince(cachedAt) > Self.cacheLifetime {
-            reload()
-        }
-        switch cache[hotkey.id] {
-        case let .combo(combo):
-            EventPoster.press(combo)
-        case let .doubleTap(keyCode, mask):
-            EventPoster.tapModifier(keyCode: keyCode, mask: mask)
-            DispatchQueue.main.asyncAfter(deadline: .now() + Self.doubleTapDelay) {
-                EventPoster.tapModifier(keyCode: keyCode, mask: mask)
-            }
-        case .disabled:
-            return false
-        case nil:
-            guard let fallback else { return false }
-            EventPoster.press(fallback)
-        }
-        return true
+    init(readEntries: @escaping () -> [String: Any] = {
+        UserDefaults(suiteName: "com.apple.symbolichotkeys")?.dictionary(forKey: "AppleSymbolicHotKeys") ?? [:]
+    }) {
+        self.readEntries = readEntries
     }
 
-    private func reload() {
-        cachedAt = .now
-        let defaults = UserDefaults(suiteName: "com.apple.symbolichotkeys")
-        let entries = defaults?.dictionary(forKey: "AppleSymbolicHotKeys") ?? [:]
-        cache = entries.reduce(into: [:]) { result, entry in
-            if let id = Int(entry.key), let binding = SymbolicHotkeyBinding(plistEntry: entry.value) {
-                result[id] = binding
-            }
-        }
+    func binding(for hotkey: Hotkey) -> SymbolicHotkeyBinding? {
+        guard let entry = readEntries()[String(hotkey.id)] else { return nil }
+        return SymbolicHotkeyBinding(plistEntry: entry)
     }
 }
