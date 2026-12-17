@@ -110,6 +110,33 @@ import Testing
         }
     }
 
+    /// HFS+ is writable but has no swap rename, so an install there could only fail after the download.
+    @Test func refusesVolumeWithoutSwapRenaming() throws {
+        let fixture = try Fixture()
+        defer { fixture.clean() }
+        let image = fixture.root.appending(path: "hfs.dmg")
+        try Fixture.run("/usr/bin/hdiutil", "create", "-quiet", "-size", "10m", "-fs", "HFS+", "-volname", "Old",
+                        image.path)
+        try Fixture.mounted(image, at: fixture.root.appending(path: "volume"), readOnly: false) { volume in
+            let app = volume.appending(path: "Kinetic.app")
+            try FileManager.default.createDirectory(at: app, withIntermediateDirectories: false)
+            #expect(FileManager.default.isWritableFile(atPath: app.path))
+            #expect(!UpdateInstaller.canReplace(app))
+        }
+    }
+
+    /// Bytes that can't be mounted: reaching `hdiutil` with them would fail as `.mount`, not as a signature.
+    @Test func rejectsUnsignedImageBeforeMounting() async throws {
+        let fixture = try Fixture()
+        defer { fixture.clean() }
+        let dmg = fixture.root.appending(path: "Kinetic.dmg")
+        try Data("not a disk image".utf8).write(to: dmg)
+
+        await #expect(throws: UpdateInstaller.Failure.signature("Kinetic.dmg")) { try await fixture.install(dmg) }
+
+        try fixture.expectCleanedUp()
+    }
+
     @Test func releaseRequirements() throws {
         let team = #"anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13] and certificate leaf[subject.OU] = "K3UY67D777""#
         let release = UpdateInstaller.Requirements.release
@@ -226,10 +253,10 @@ import Testing
             return dmg
         }
 
-        static func mounted(_ dmg: URL, at volume: URL, _ body: (URL) throws -> Void) throws {
+        static func mounted(_ dmg: URL, at volume: URL, readOnly: Bool = true, _ body: (URL) throws -> Void) throws {
             try FileManager.default.createDirectory(at: volume, withIntermediateDirectories: true)
-            try run("/usr/bin/hdiutil", "attach", dmg.path, "-readonly", "-nobrowse", "-noautoopen",
-                    "-mountpoint", volume.path)
+            try run("/usr/bin/hdiutil", "attach", dmg.path, readOnly ? "-readonly" : "-readwrite", "-nobrowse",
+                    "-noautoopen", "-mountpoint", volume.path)
             defer { _ = try? run("/usr/bin/hdiutil", "detach", volume.path, "-force") }
             try body(volume)
         }

@@ -42,7 +42,9 @@ public struct UpdateInstaller: Sendable {
     }
 
     public static func canReplace(_ app: URL) -> Bool {
-        [app, app.deletingLastPathComponent()].allSatisfy { FileManager.default.isWritableFile(atPath: $0.path) }
+        let volume = try? app.resourceValues(forKeys: [.volumeSupportsSwapRenamingKey])
+        return volume?.volumeSupportsSwapRenaming == true
+            && [app, app.deletingLastPathComponent()].allSatisfy { FileManager.default.isWritableFile(atPath: $0.path) }
     }
 
     static func check(_ url: URL, _ requirement: String) throws {
