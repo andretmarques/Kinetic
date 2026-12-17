@@ -11,8 +11,8 @@ import sys
 from pathlib import Path
 from urllib.parse import unquote
 
-LINK = re.compile(r"""\]\(([^)\s]+)|(?:src|href)=["']([^"']*)""")
-EXTERNAL = re.compile(r'^([a-z][a-z0-9+.-]*:|//)')
+LINK = re.compile(r"""\]\(\s*([^)\s]+)|(?i:src|href)\s*=\s*["']([^"']*)""")
+EXTERNAL = re.compile(r'^([a-z][a-z0-9+.-]*:|//)', re.I)
 
 
 def broken_links(docs, tracked):
@@ -22,7 +22,7 @@ def broken_links(docs, tracked):
         for match in LINK.finditer(text):
             link = match.group(1) or match.group(2)
             target = unquote(re.split(r'[#?]', link)[0])
-            if not target or EXTERNAL.match(link):
+            if EXTERNAL.match(link):
                 continue
             if posixpath.normpath(posixpath.join(posixpath.dirname(doc), target)) not in known:
                 broken.append(f'{doc}: {link}')
@@ -35,6 +35,10 @@ assert broken_links({'README.md': '[w](https://x.y/z) [m](mailto:a@b.c) [h](//x.
 assert broken_links({'Docs/guide.md': '[up](../README.md) [img](img/a.gif)'}, sample) == []
 assert broken_links({'README.md': '[x](docs/guide.md) [y](Missing.md#a) <a href="Gone"> <img src=\'lost.png\'>'}, sample) == ['README.md: docs/guide.md', 'README.md: Missing.md#a', 'README.md: Gone', 'README.md: lost.png']
 assert broken_links({'Docs/guide.md': '[out](../../README.md) [abs](/LICENSE) [img](a.gif)'}, sample) == ['Docs/guide.md: ../../README.md', 'Docs/guide.md: /LICENSE', 'Docs/guide.md: a.gif']
+assert broken_links({'README.md': '[r](readme.md)'}, ['README.md']) == ['README.md: readme.md']
+assert broken_links({'README.md': '<a href = "a"> <img SRC="b">'}, sample) == ['README.md: a', 'README.md: b']
+assert broken_links({'README.md': '[w](HTTPS://x.y) [m](Mailto:a@b.c)'}, sample) == []
+assert broken_links({'README.md': '[a]( nope.md)'}, sample) == ['README.md: nope.md']
 
 if __name__ == '__main__':
     root = Path(__file__).resolve().parent.parent
