@@ -7,7 +7,7 @@ struct GeneralView: View {
     @Environment(SettingsStore.self) private var store
     @Environment(UpdateMonitor.self) private var updates
     @State private var isConfirmingReset = false
-    @FocusState private var releaseLinkFocused: Bool
+    @FocusState private var updateActionFocused: Bool
 
     var body: some View {
         ScrollViewReader { reader in
@@ -22,7 +22,7 @@ struct GeneralView: View {
             .onChange(of: updatesRequest, initial: true) {
                 guard updatesRequest != 0 else { return }
                 reader.scrollTo("updates", anchor: .top)
-                releaseLinkFocused = updates.release != nil
+                updateActionFocused = updates.release != nil
                 updatesRequest = 0
             }
         }
@@ -143,7 +143,7 @@ struct GeneralView: View {
             Button("Check for Updates") {
                 updates.checkNow()
             }
-            .disabled(!updates.hasKnownInstalledVersion || updates.isChecking)
+            .disabled(!updates.hasKnownInstalledVersion || updates.isChecking || updates.isInstalling)
 
             if updates.isChecking {
                 Text("Checking…")
@@ -156,10 +156,15 @@ struct GeneralView: View {
                 Text("Kinetic is up to date.")
                     .foregroundStyle(.secondary)
             case .available(let release):
-                Text("Kinetic \(release.tag) is available.")
-                    .foregroundStyle(.secondary)
-                Link("View Release on GitHub", destination: release.url)
-                    .focused($releaseLinkFocused)
+                availableRows(release, failed: false)
+            case .installFailed(let release):
+                availableRows(release, failed: true)
+            case .installing(let release):
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("Installing Kinetic \(release.tag)…")
+                }
             case .failed:
                 Text("Couldn’t check for updates. Try again.")
                     .foregroundStyle(.secondary)
@@ -169,12 +174,35 @@ struct GeneralView: View {
         } footer: {
             Group {
                 if updates.hasKnownInstalledVersion {
-                    Text("Settings checks GitHub once a day while open. You can also check now.")
+                    Text("Settings checks GitHub once a day while open. Kinetic installs an update only when you choose Install and Relaunch.")
                 } else {
                     Text("Kinetic can’t check for updates because the installed version is unknown.")
                 }
             }
             .foregroundStyle(.secondary)
+        }
+    }
+
+    @ViewBuilder
+    private func availableRows(_ release: UpdateCheck.Release, failed: Bool) -> some View {
+        Text("Kinetic \(release.tag) is available.")
+            .foregroundStyle(.secondary)
+        if failed {
+            Text("Couldn’t install the update. Try again, or download it from GitHub.")
+                .foregroundStyle(.secondary)
+        }
+        if updates.canInstall {
+            Button("Install and Relaunch") {
+                updates.install()
+            }
+            .disabled(updates.isChecking)
+            .focused($updateActionFocused)
+            Link("View Release on GitHub", destination: release.url)
+        } else {
+            Text("Kinetic can’t replace itself in this folder. Move it to Applications, or download the update from GitHub.")
+                .foregroundStyle(.secondary)
+            Link("View Release on GitHub", destination: release.url)
+                .focused($updateActionFocused)
         }
     }
 }

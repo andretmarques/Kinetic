@@ -669,6 +669,165 @@ import Testing
     }
 
     @MainActor
+    @Test func installSuccess() async throws {
+        let context = MonitorContext()
+        defer { context.clean() }
+        let recorder = RequestRecorder()
+        let held = HeldLoader()
+        var relaunches = 0
+        let monitor = context.makeMonitor(checker: offering("beta-2", recorder), install: { release in
+            #expect(release.tag == "beta-2")
+            try await held.hold()
+        }, relaunch: { relaunches += 1 })
+        defer { monitor.stop() }
+        try await context.run(monitor, automatic: false)
+        _ = await context.clock.nextSleep()
+
+        monitor.install()
+        guard case .installing = monitor.result else {
+            Issue.record("Install must show as installing")
+            return
+        }
+        #expect(monitor.release?.tag == "beta-2")
+        #expect(monitor.isInstalling)
+        await held.waitForRequest()
+
+        monitor.checkNow()
+        #expect(monitor.request == nil)
+        context.clock.wake(at: 86_400)
+        _ = await context.clock.nextSleep()
+        #expect(monitor.request == nil)
+        #expect(await recorder.requests.count == 1)
+        #expect(relaunches == 0)
+
+        let installation = monitor.installation
+        await held.finish(fail: false)
+        await installation?.value
+        #expect(relaunches == 1)
+        #expect(!monitor.isInstalling)
+        // The app is about to quit, so nothing may replace the installing state.
+        monitor.checkNow()
+        monitor.install()
+        #expect(monitor.request == nil)
+        #expect(monitor.installation == nil)
+        guard case .installing = monitor.result else {
+            Issue.record("Still installing until quit")
+            return
+        }
+    }
+
+    @MainActor
+    @Test func installFailure() async throws {
+        let context = MonitorContext()
+        defer { context.clean() }
+        let attempts = RequestRecorder()
+        var relaunches = 0
+        let monitor = context.makeMonitor(checker: offering("beta-2"), install: { release in
+            _ = await attempts.record(URLRequest(url: release.url))
+            throw URLError(.cannotWriteToFile)
+        }, relaunch: { relaunches += 1 })
+        defer { monitor.stop() }
+        try await context.run(monitor, automatic: false)
+
+        for attempt in 1...2 {
+            monitor.install()
+            await monitor.installation?.value
+            guard case .installFailed = monitor.result else {
+            Issue.record("Failure must show")
+            return
+        }
+            #expect(monitor.release?.tag == "beta-2")
+            #expect(!monitor.isInstalling)
+            #expect(await attempts.requests.count == attempt)
+        }
+        #expect(relaunches == 0)
+    }
+
+    @MainActor
+    @Test func installUnavailable() async throws {
+        let context = MonitorContext()
+        defer { context.clean() }
+        let attempts = RequestRecorder()
+        let monitor = context.makeMonitor(checker: offering("beta-2"), canInstall: false, install: { release in
+            _ = await attempts.record(URLRequest(url: release.url))
+        })
+        defer { monitor.stop() }
+        try await context.run(monitor, automatic: false)
+
+        monitor.install()
+        await monitor.installation?.value
+        guard case .available = monitor.result else {
+            Issue.record("Release stays available")
+            return
+        }
+        #expect(!monitor.canInstall)
+        #expect(await attempts.requests.isEmpty)
+    }
+
+    @MainActor
+    @Test func installQuitBeforeSwap() async throws {
+        let context = MonitorContext()
+        defer { context.clean() }
+        let (started, signal) = AsyncStream<Void>.makeStream()
+        var relaunches = 0
+        let monitor = context.makeMonitor(checker: offering("beta-2"), install: { _ in
+            signal.yield()
+            try await Task.sleep(for: .seconds(60))
+        }, relaunch: { relaunches += 1 })
+        try await context.run(monitor, automatic: false)
+        monitor.install()
+        try #require(monitor.isInstalling)
+        for await _ in started { break }
+        monitor.stop()
+        #expect(monitor.isInstalling)
+
+        await monitor.finishBeforeQuit()
+
+        #expect(!monitor.isInstalling)
+        #expect(relaunches == 0)
+    }
+
+    @MainActor
+    @Test func installQuitAfterSwap() async throws {
+        let context = MonitorContext()
+        defer { context.clean() }
+        // `HeldLoader` ignores cancellation, like the swap and the restart after it.
+        let held = HeldLoader()
+        var relaunches = 0
+        var quit = false
+        let monitor = context.makeMonitor(checker: offering("beta-2"), install: { _ in
+            try await held.hold()
+        }, relaunch: { relaunches += 1 })
+        try await context.run(monitor, automatic: false)
+        monitor.install()
+        try #require(monitor.isInstalling)
+        await held.waitForRequest()
+        monitor.stop()
+        #expect(monitor.isInstalling)
+
+        let quitting = Task {
+            await monitor.finishBeforeQuit()
+            quit = true
+        }
+        for _ in 0..<10 { await Task.yield() }
+        #expect(!quit)
+        await held.finish(fail: false)
+        await quitting.value
+
+        #expect(relaunches == 1)
+        #expect(!monitor.isInstalling)
+    }
+
+    private func offering(_ tag: String, _ recorder: RequestRecorder = RequestRecorder()) -> UpdateCheck {
+        let records = [release(tag)]
+        let data = try! JSONSerialization.data(withJSONObject: records)
+        return UpdateCheck { request in
+            _ = await recorder.record(request)
+            return (data, Self.response(for: request))
+        }
+    }
+
+    @MainActor
     private final class MonitorContext {
         let suite = "UpdateCheckTests.\(UUID())"
         let defaults: UserDefaults
@@ -678,10 +837,14 @@ import Testing
 
         func clean() { defaults.removePersistentDomain(forName: suite) }
 
-        func makeMonitor(installed: String = "beta-1", checker: UpdateCheck) -> UpdateMonitor {
+        func makeMonitor(
+            installed: String = "beta-1", checker: UpdateCheck, canInstall: Bool = true,
+            install: @escaping @Sendable (UpdateCheck.Release) async throws -> Void = { _ in },
+            relaunch: @escaping @MainActor () async -> Void = {}
+        ) -> UpdateMonitor {
             UpdateMonitor(installed: installed, checker: checker, defaults: defaults,
                           now: { self.clock.now }, monotonicNow: { self.clock.instant },
-                          sleep: clock.sleep)
+                          sleep: clock.sleep, canInstall: canInstall, install: install, relaunch: relaunch)
         }
 
         func stop(_ monitor: UpdateMonitor) async {

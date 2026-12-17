@@ -68,6 +68,12 @@ final class SettingsEffectHandler {
         }
     }
 
+    /// The new bundle is already in place, so quitting finishes the update even if reopening fails.
+    func relaunchAfterUpdate() async {
+        if agent.isRunning { await agent.restart().value }
+        agent.relaunchApp { NSApp.terminate(nil) }
+    }
+
     private func startObserving() {
         observe(.configChanged) { [weak self] store, _ in
             guard let self else { return }
