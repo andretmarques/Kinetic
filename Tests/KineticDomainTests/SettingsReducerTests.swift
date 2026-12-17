@@ -1016,6 +1016,7 @@ extension SettingsReducerTests {
 
         let edit = ConfigEdit.setPointerSpeed(mouse: mouse.key, 4)
         #expect(SettingsReducer.reduce(&state, .edit(edit)) == [.persist(edit)])
+        commit(&state, edit)
         #expect(state.config.mice[mouse.key]?.pointer.speed == 4)
         #expect(state.liveProfile == .unavailable)
         #expect(state.actionGuidance == live.actionFailure?.guidance)
