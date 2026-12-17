@@ -136,7 +136,7 @@ public struct ConfigRepository: Sendable {
                     return config
                 }
                 // The committed file revision already invalidated this request.
-                try? writeAtomically(record, to: testURL)
+                try? Self.writeAtomically(record, to: testURL)
             }
             return config
         }
@@ -183,7 +183,7 @@ public struct ConfigRepository: Sendable {
                     return false
                 }
             }
-            try writeAtomically(TestRecord(test: test, expected: action, configRevision: revision), to: testURL)
+            try Self.writeAtomically(TestRecord(test: test, expected: action, configRevision: revision), to: testURL)
             return true
         }
     }
@@ -214,7 +214,7 @@ public struct ConfigRepository: Sendable {
                 return false
             }
             record.test.phase = phase
-            try writeAtomically(record, to: testURL)
+            try Self.writeAtomically(record, to: testURL)
             return true
         }
     }
@@ -228,7 +228,7 @@ public struct ConfigRepository: Sendable {
             } else {
                 record.test.phase = .cancelled
             }
-            try writeAtomically(record, to: testURL)
+            try Self.writeAtomically(record, to: testURL)
             return record.test
         }
     }
@@ -245,7 +245,7 @@ public struct ConfigRepository: Sendable {
                 guard record.test == armed, tick <= now, now < armed.deadline,
                       configRevision() == record.configRevision else { return false }
                 record.test.phase = .running(startedAt: now)
-                return (try? writeAtomically(record, to: testURL)) != nil
+                return (try? Self.writeAtomically(record, to: testURL)) != nil
             }
         }
     }
@@ -263,11 +263,11 @@ public struct ConfigRepository: Sendable {
             let tick = uptime()
             guard tick < confirmed.deadline else { return nil }
             record.test.phase = action.category == .mouse ? .armed(armedAt: tick) : .running(startedAt: tick)
-            try writeAtomically(record, to: testURL)
+            try Self.writeAtomically(record, to: testURL)
             if action.category == .mouse, !install(record.test, action) {
                 record.test.phase = .unavailable
                 do {
-                    try writeAtomically(record, to: testURL)
+                    try Self.writeAtomically(record, to: testURL)
                 } catch {
                     unlink(testURL.path)
                     throw error
