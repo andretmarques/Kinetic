@@ -1,6 +1,6 @@
 # Kinetic
 
-A macOS 26 app that makes a PC mouse and keyboard feel native on the Mac ([README](README.md)).
+A macOS 26 app that makes a PC mouse and keyboard feel native on the Mac ([README](README.md)). [STRUCTURE.md](STRUCTURE.md) has the rules for where files and facts go.
 
 ## Where things live
 
