@@ -12,6 +12,9 @@ final class SettingsEffectHandler {
 
     private var observers: [NSObjectProtocol] = []
     private var pollTask: Task<Void, Never>?
+    private var testTask: Task<Void, Never>?
+    private var pollingTest: BindingTest?
+    private var terminationReply: (() -> Void)?
     private var learnTask: Task<Void, Never>?
     private var profileTimeout: Task<Void, Never>?
     private var profileProof: (nonce: UUID, writer: UUID)?
@@ -56,10 +59,19 @@ final class SettingsEffectHandler {
             AgentChannel.post(.statusRequested)
         case .reapply:
             AgentChannel.post(.reapplyRequested)
+        case let .beginButtonTest(test):
+            beginTest(test)
+        case let .confirmButtonTest(id):
+            confirmTest(id)
+        case let .cancelButtonTest(id):
+            cancelTest(id)
+        case let .finishButtonTest(id):
+            finishTest(id)
         case .startLearning:
             startLearning()
         case .stopLearning:
-            stopLearning()
+            // Cancellation can settle synchronously and restart learning before this effect runs.
+            if !store.state.isIdentifyingButtons { stopLearning() }
         case let .clearHighlight(generation):
             clearHighlight(generation: generation)
         case let .exportSettings(config):
@@ -69,6 +81,15 @@ final class SettingsEffectHandler {
         case .loadShortcutNames:
             loadShortcutNames()
         }
+    }
+
+    func deferTermination(reply: @escaping () -> Void) -> Bool {
+        if terminationReply != nil { return true }
+        guard let test = pollingTest, test.phase.canCancel else { return false }
+        cancelTrackedTest()
+        guard let current = pollingTest, current.id == test.id, current.phase.canCancel else { return false }
+        terminationReply = reply
+        return true
     }
 
     private func startObserving() {
@@ -91,10 +112,23 @@ final class SettingsEffectHandler {
             self?.profileProof = nil
         }
         observe(.buttonPressed) { store, payload in
-            if let payload, let button = Int(payload) {
+            if store.state.isIdentifyingButtons, NSApp.isActive,
+               let payload, let button = Int(payload), (2..<Int.max).contains(button) {
                 store.send(.buttonPressed(button))
             }
         }
+
+        observe(.bindingTestChanged) { [weak self] _, payload in
+            if let payload, let id = UUID(uuidString: payload) { self?.readTest(id) }
+        }
+        observers.append(NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.cancelTrackedTest()
+                self?.stopLearning()
+            }
+        })
 
         refreshConfig()
         reportAgentState()
@@ -281,13 +315,101 @@ final class SettingsEffectHandler {
         }
     }
 
+    private func beginTest(_ test: BindingTest) {
+        guard terminationReply == nil, store.state.buttonTest == test,
+              (try? repository.beginTest(test, expected: store.state.config)) == true else {
+            store.send(.testUnavailable(test.id, missingResult: false))
+            return
+        }
+        testTask?.cancel()
+        pollingTest = test
+        wakeTest(test.id)
+        testTask = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .milliseconds(250)) } catch { break }
+                self?.pollTest(test.id)
+            }
+        }
+    }
+
+    private func readTest(_ id: UUID) {
+        guard pollingTest?.id == id, let update = try? repository.readTest(id),
+              store.state.acceptsButtonTestUpdate(update) else { return }
+        pollingTest = update
+        store.send(.testChanged(update))
+        if !update.phase.isSettled && !update.phase.canCancel { allowTermination() }
+    }
+
+    private func pollTest(_ id: UUID) {
+        if store.state.buttonTestCancellationID == id { cancelTest(id) }
+        readTest(id)
+        guard let test = pollingTest, test.id == id else { return }
+        let now = DispatchTime.now().uptimeNanoseconds
+        if store.state.shouldTimeOutButtonTest(test, now: now) {
+            store.send(.testUnavailable(id))
+            return
+        }
+        if store.state.shouldWakeButtonTest(test) { wakeTest(id) }
+        else if test.phase == .ready { confirmTest(id) }
+    }
+
+    private func confirmTest(_ id: UUID) {
+        let state = store.state
+        guard state.buttonTestCancellationID != id, pollingTest?.id == id,
+              let ready = state.buttonTest, ready.id == id, ready.phase == .ready,
+              state.status.writer == ready.writer, state.selectedMouseKey == ready.mouse,
+              ready.assignment(in: state.config) == state.buttonTestAction,
+              (try? repository.advanceTest(ready, to: .confirmed)) == true else { return }
+        var confirmed = ready
+        confirmed.phase = .confirmed
+        pollingTest = confirmed
+        store.send(.testChanged(confirmed))
+        wakeTest(id)
+    }
+
+    private func cancelTrackedTest() {
+        guard let id = pollingTest?.id else { return }
+        if store.state.buttonTest?.id == id { store.send(.cancelButtonTest) }
+        else { cancelTest(id) }
+    }
+
+    private func cancelTest(_ id: UUID) {
+        guard let tracked = pollingTest, tracked.id == id, tracked.phase.canCancel else { return }
+        if let cancelled = try? repository.requestCancellation(id, writer: tracked.writer),
+           store.state.acceptsButtonTestUpdate(cancelled) {
+            pollingTest = cancelled
+            wakeTest(id)
+            store.send(.testChanged(cancelled))
+            if !cancelled.phase.isSettled && !cancelled.phase.canCancel { allowTermination() }
+        }
+    }
+
+    private func finishTest(_ id: UUID) {
+        guard let test = pollingTest, test.id == id else { return }
+        pollingTest = nil
+        testTask?.cancel()
+        testTask = nil
+        try? repository.removeTest(id, writer: test.writer)
+        allowTermination()
+    }
+
+    private func allowTermination() {
+        let reply = terminationReply
+        terminationReply = nil
+        reply?()
+    }
+
+    private func wakeTest(_ id: UUID) {
+        AgentChannel.post(.bindingTestChanged, payload: id.uuidString)
+    }
+
     /// Learn mode expires unless renewed, so a crash here can never leave the mouse's side buttons dead.
     private func startLearning() {
         learnTask?.cancel()
         learnTask = Task {
             var isRenewing = false
             while !Task.isCancelled {
-                if NSApp.isActive {
+                if NSApp.isActive && store.state.isIdentifyingButtons {
                     AgentChannel.post(.learnRenew)
                     isRenewing = true
                 } else if isRenewing {

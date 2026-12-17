@@ -53,6 +53,7 @@ public struct SettingsState: Equatable, Sendable {
     public var status: AgentStatus
     public var agentRunning = false
     public var section: SettingsSection? = .pointer
+    fileprivate var hasLiveStatusWriter = false
     public fileprivate(set) var liveProfile: MouseProfileUse = .unavailable
     public fileprivate(set) var pendingProfile: PendingProfile?
     public fileprivate(set) var profileClickCutoff: TimeInterval = -.infinity
@@ -67,6 +68,66 @@ public struct SettingsState: Equatable, Sendable {
     public var highlightGeneration = 0
     public var detectedButtons: Set<Int> = []
     public var shortcutNames: [String] = []
+
+    public fileprivate(set) var buttonsVisible = false
+    fileprivate var trackedButtonTest: BindingTest?
+    public var buttonTest: BindingTest? { buttonTestAction == nil ? nil : trackedButtonTest }
+    public fileprivate(set) var buttonTestCancellationID: UUID?
+    public fileprivate(set) var buttonTestAction: KineticAction?
+    fileprivate var testResultMissing = false
+
+    fileprivate var canUseButtonTest: Bool {
+        buttonsVisible && section == .buttons && hasLiveStatusWriter && status.writer != nil
+            && banner == nil && !config.paused && !isOnboardingPresented
+    }
+
+    private var hasPendingButtonTest: Bool { trackedButtonTest?.phase.isSettled == false }
+
+    public var buttonTestCancellationMessage: String? {
+        guard hasPendingButtonTest, buttonTestCancellationID == trackedButtonTest?.id else { return nil }
+        return "Waiting for the previous test to end. Its action may still run. Wait before pressing a mouse button."
+    }
+
+    public var isIdentifyingButtons: Bool {
+        buttonsVisible && section == .buttons && isListening && !isOnboardingPresented
+            && !(hasPendingButtonTest && buttonTestAction == nil)
+            && !(hasPendingButtonTest && buttonTestAction?.category == .mouse && buttonTest?.phase != .requested
+                 && buttonTest?.phase != .ready)
+    }
+
+    public var buttonTestMessage: String? {
+        testResultMissing ? "No result received" : buttonTest?.phase.message
+    }
+
+    public func acceptsButtonTestUpdate(_ test: BindingTest) -> Bool {
+        guard let current = trackedButtonTest else { return false }
+        return current.id == test.id && current.writer == test.writer && current.mouse == test.mouse
+            && current.button == test.button && current.issued == test.issued && current.phase.canObserve(test.phase)
+    }
+
+    public func shouldTimeOutButtonTest(_ test: BindingTest, now: UInt64) -> Bool {
+        guard trackedButtonTest == test, !test.phase.isSettled else { return false }
+        var deadline = test.deadline
+        if test.phase == .confirmed, buttonTestCancellationID == test.id || buttonTestAction?.category == .mouse {
+            // The agent may have installed an arm while mailbox reads were failing.
+            deadline += min(BindingTest.armLifetime, UInt64.max - deadline)
+        }
+        return now >= deadline && now - deadline >= BindingTest.handshake
+    }
+
+    public func shouldWakeButtonTest(_ test: BindingTest) -> Bool {
+        switch test.phase {
+        case .cancelling: true
+        case .requested, .confirmed: buttonTestCancellationID != test.id
+        default: false
+        }
+    }
+
+    public func canTestButton(_ button: Int) -> Bool {
+        canUseButtonTest && !hasPendingButtonTest
+            && config.isSelectableMouse(selectedMouseKey, devices: status.devices)
+            && BindingTest.assignment(in: config, mouse: selectedMouseKey, button: button) != nil
+    }
 
     public init(config: KineticConfig, status: AgentStatus, history: HistoryControls = .init(), configAvailable: Bool = true) {
         self.config = config
@@ -104,7 +165,7 @@ public struct SettingsState: Equatable, Sendable {
         var rows = Set(MouseButtons.standard)
         rows.formUnion(mouse.buttons.keys.compactMap(Int.init))
         rows.formUnion(detectedButtons.filter { $0 > 1 })
-        return rows.sorted()
+        return rows.filter { $0 >= 2 && $0 < Int.max }.sorted()
     }
 
     public var accessibilityGranted: Bool {
@@ -145,6 +206,11 @@ public struct SettingsState: Equatable, Sendable {
         return nil
     }
 
+    public var actionGuidance: String? {
+        guard hasLiveStatusWriter, agentRunning, banner == nil, !config.paused else { return nil }
+        return status.actionFailure?.guidance
+    }
+
     public var health: AgentHealth {
         if !agentRunning { return .notRunning }
         if config.paused { return .paused }
@@ -172,6 +238,10 @@ public enum SettingsIntent: Sendable {
     case buttonsScreenAppeared
     case buttonsScreenDisappeared
     case buttonPressed(Int)
+    case testButton(mouse: String, button: Int, expected: KineticAction, id: UUID, now: UInt64)
+    case testChanged(BindingTest)
+    case cancelButtonTest
+    case testUnavailable(UUID, missingResult: Bool = true)
     case highlightExpired(generation: Int)
 
     case presentOnboarding
@@ -214,6 +284,10 @@ public enum SettingsEffect: Equatable, Sendable {
     case checkStatus
     case reapply
     case startLearning
+    case beginButtonTest(BindingTest)
+    case confirmButtonTest(UUID)
+    case cancelButtonTest(UUID)
+    case finishButtonTest(UUID)
     case stopLearning
     case clearHighlight(generation: Int)
     case exportSettings(KineticConfig)
@@ -223,6 +297,35 @@ public enum SettingsEffect: Equatable, Sendable {
 
 public enum SettingsReducer: Reducer {
     public static func reduce(_ state: inout SettingsState, _ intent: SettingsIntent) -> [SettingsEffect] {
+        let previousConfig = state.config
+        let wasIdentifying = state.isIdentifyingButtons
+        var effects = reduceIntent(&state, intent)
+        if let test = state.buttonTest,
+           !state.canUseButtonTest || state.status.writer != test.writer || state.selectedMouseKey != test.mouse
+           || previousConfig != state.config || intentRestartsAgent(intent)
+           || !test.isSelectable(in: state.config, devices: state.status.devices) {
+            state.buttonTestAction = nil
+            state.testResultMissing = false
+            if test.phase.isSettled {
+                state.trackedButtonTest = nil
+            } else {
+                effects.insert(.cancelButtonTest(test.id), at: 0)
+            }
+        }
+        for effect in effects {
+            if case let .cancelButtonTest(id) = effect, let test = state.trackedButtonTest,
+               test.id == id, !test.phase.isSettled {
+                state.buttonTestCancellationID = id
+            }
+        }
+        if wasIdentifying != state.isIdentifyingButtons {
+            let effect: SettingsEffect = state.isIdentifyingButtons ? .startLearning : .stopLearning
+            if !effects.contains(effect) { effects.append(effect) }
+        }
+        return effects
+    }
+
+    private static func reduceIntent(_ state: inout SettingsState, _ intent: SettingsIntent) -> [SettingsEffect] {
         switch intent {
         case .started:
             state.isOnboardingPresented = !state.config.onboardingDone
@@ -235,7 +338,7 @@ public enum SettingsReducer: Reducer {
             if case .replace = change { state.selectedMouseKey = KineticConfig.allMiceKey }
             // The login item handler owns registration, including rollback.
             if case .edit(.setAgentEnabled) = change { state.configAvailable = true }
-            return reduce(&state, .configLoaded(snapshot.config, history: snapshot.history))
+            return reduceIntent(&state, .configLoaded(snapshot.config, history: snapshot.history))
 
         case let .configLoaded(config, history):
             let needsEnsure = !state.configAvailable && !state.agentRunning && state.registration != .enabled
@@ -259,7 +362,8 @@ public enum SettingsReducer: Reducer {
 
         case let .statusLoaded(status, live):
             state.status = status
-            state.liveProfile = live ? state.confirmedProfile(from: status) : .unavailable
+            state.hasLiveStatusWriter = live && state.agentRunning
+            state.liveProfile = state.hasLiveStatusWriter ? state.confirmedProfile(from: status) : .unavailable
             reconcileSelection(&state)
             return []
 
@@ -267,6 +371,7 @@ public enum SettingsReducer: Reducer {
             if !isRunning && state.agentRunning {
                 state.pendingProfile = nil
                 state.profileClickCutoff = max(state.profileClickCutoff, now)
+                state.hasLiveStatusWriter = false
                 state.liveProfile = .unavailable
             }
             state.agentRunning = isRunning
@@ -277,6 +382,7 @@ public enum SettingsReducer: Reducer {
             state.recovery.wasQuitByUser = true
             state.agentRunning = false
             state.pendingProfile = nil
+            state.hasLiveStatusWriter = false
             state.liveProfile = .unavailable
             return []
 
@@ -314,24 +420,60 @@ public enum SettingsReducer: Reducer {
         case let .expireProfile(id, _):
             guard let pending = state.pendingProfile, pending.id == id else { return [] }
             finishProfile(&state, pending: pending)
+            state.hasLiveStatusWriter = false
             state.liveProfile = .unavailable
             return []
 
         case let .confirmProfile(id, status, now):
             guard state.agentRunning, let pending = state.pendingProfile, pending.id == id else { return [] }
-            guard now < pending.deadline else { return reduce(&state, .expireProfile(id, now: now)) }
+            guard now < pending.deadline else { return reduceIntent(&state, .expireProfile(id, now: now)) }
             finishProfile(&state, pending: pending)
-            _ = reduce(&state, .statusLoaded(status, live: true))
+            _ = reduceIntent(&state, .statusLoaded(status, live: true))
             guard pending.purpose != .refresh, !state.isOnboardingPresented, let key = state.liveProfile.key else { return [] }
             state.selectedMouseKey = key
             if case .menu = pending.purpose { state.section = .scrolling }
             return []
 
         case .buttonsScreenAppeared:
-            return [.startLearning]
+            state.buttonsVisible = true
+            return []
 
         case .buttonsScreenDisappeared:
-            return [.stopLearning]
+            state.buttonsVisible = false
+            return []
+
+        case let .testButton(mouse, button, expected, id, now):
+            guard state.selectedMouseKey == mouse, state.canTestButton(button), let writer = state.status.writer else { return [] }
+            let test = BindingTest(id: id, writer: writer, mouse: mouse, button: button, issued: now)
+            guard test.assignment(in: state.config) == expected else { return [] }
+            state.trackedButtonTest = test
+            state.buttonTestAction = expected
+            state.testResultMissing = false
+            return [.beginButtonTest(test)]
+
+        case let .testChanged(test):
+            guard state.acceptsButtonTestUpdate(test) else { return [] }
+            state.trackedButtonTest = test
+            if test.phase == .ready, state.buttonTestCancellationID != test.id {
+                return [.confirmButtonTest(test.id)]
+            }
+            guard test.phase.isSettled else { return [] }
+            state.buttonTestCancellationID = nil
+            if state.buttonTestAction == nil { state.trackedButtonTest = nil }
+            return [.finishButtonTest(test.id)]
+
+        case .cancelButtonTest:
+            guard let test = state.buttonTest, test.phase.canCancel else { return [] }
+            return [.cancelButtonTest(test.id)]
+
+        case let .testUnavailable(id, missingResult):
+            guard var test = state.trackedButtonTest, test.id == id, !test.phase.isSettled,
+                  missingResult || state.buttonTest != nil else { return [] }
+            test.phase = .unavailable
+            state.buttonTestCancellationID = nil
+            state.trackedButtonTest = state.buttonTestAction == nil ? nil : test
+            state.testResultMissing = missingResult && state.buttonTestAction != nil
+            return missingResult ? [.cancelButtonTest(id), .finishButtonTest(id)] : [.finishButtonTest(id)]
 
         case let .buttonPressed(button):
             state.detectedButtons.insert(button)
@@ -366,7 +508,7 @@ public enum SettingsReducer: Reducer {
 
         case .restartAgent:
             guard state.registration == .enabled else {
-                return reduce(&state, .setAgentEnabled(true))
+                return reduceIntent(&state, .setAgentEnabled(true))
             }
             state.recovery.wasQuitByUser = false
             return [.restartAgent]
@@ -426,6 +568,11 @@ public enum SettingsReducer: Reducer {
             state.shortcutNames = names
             return []
         }
+    }
+
+    private static func intentRestartsAgent(_ intent: SettingsIntent) -> Bool {
+        if case .restartAgent = intent { return true }
+        return false
     }
 
     private static func discardNavigation(_ state: inout SettingsState, now: TimeInterval) -> [SettingsEffect] {

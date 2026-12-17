@@ -10,6 +10,7 @@ public enum AgentMessage: String, Sendable {
     case learnRenew
     case learnStop
     case buttonPressed
+    case bindingTestChanged
     case agentQuitByUser
 
     fileprivate var name: Notification.Name {

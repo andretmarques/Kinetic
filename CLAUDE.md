@@ -18,6 +18,16 @@ A macOS 26 app that makes a PC mouse and keyboard feel native on the Mac ([READM
 | `ReleaseNotes/` | One file per release, named after its version (the tag without a leading `v`) | [ReleaseNotes](ReleaseNotes) |
 | CI | Verifies pull requests into `dev` and pushes to `dev` | [.github/workflows/build.yml](.github/workflows/build.yml) |
 
+[The Settings window](Sources/Kinetic/App/KineticApp.swift) owns the [update monitor](Sources/KineticInfrastructure/UpdateMonitor.swift). The monitor uses the [GitHub release lookup](Sources/KineticInfrastructure/UpdateCheck.swift) for automatic and manual checks.
+
+The agent’s [keyboard mapper](Sources/KineticInfrastructure/KeyMapper.swift) handles all of Kinetic’s per-service HID key map writes on one queue. The `keyboard-claims.json` file beside the config tracks ownership by service for the current macOS boot. Before changing a service’s map, the mapper clears its confirmed claims on disk and marks proposed mappings as pending. If it skips the write or the service rejects it, the mapper saves only prior claims that still match. After an accepted write, it confirms additions only when the same service returns the exact target map. If verification or the final save fails, cleanup leaves uncertain rows alone because another tool may have recreated them.
+
+## Action results
+
+The background agent owns action outcomes because it observes event dispatch and system tool exits. See [ActionOutcome](Sources/KineticDomain/Models/ActionOutcome.swift) for the result contract. Settings reads the current failure from the agent status and shows it only while the writer is confirmed live. Profile navigation also checks that the reported profile matches the saved settings.
+
+Buttons tests use the saved assignment for the row shown in Settings, even when the live profile differs. A transient request identifies the row and writer. The agent checks the saved assignment before dispatch and reports the result separately from ordinary action failures. A click test waits up to 10 seconds and uses the physical press's points. Before routing the press, the tap records the claim in the mailbox against the same saved config revision. The press follows the live rules if the mailbox cannot grant the claim. After a successful claim, the router uses the original down's event number to match its release, even after cancellation or a settings change.
+
 ## Commands
 
 - Test: `swift test`. On a Mac with Command Line Tools and no Xcode, the macro plugins are not found, so run `SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.sdk swift test -Xswiftc -plugin-path -Xswiftc /Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/testing`.

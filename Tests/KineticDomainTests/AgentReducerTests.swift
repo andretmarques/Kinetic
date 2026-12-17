@@ -318,3 +318,28 @@ import Testing
         #expect(model.speedDescription(for: 10) == "10  ·  0.42×")
     }
 }
+
+extension AgentReducerTests {
+    @Test func failureStatus() {
+        var state = AgentState(config: KineticConfig())
+        #expect(state.status.actionFailure == nil)
+        #expect(AgentReducer.reduce(&state, .actionFailureChanged(nil)).isEmpty)
+
+        let failure = ActionFailure.desktopDisabled(2)
+        let effects = AgentReducer.reduce(&state, .actionFailureChanged(failure))
+        #expect(effects == [.publish(state.status)])
+        #expect(state.status.actionFailure == failure)
+        #expect(AgentReducer.reduce(&state, .actionFailureChanged(failure)).isEmpty)
+
+        let poll = AgentIntent.statusObserved(accessibility: true, inputMonitoring: true, tapActive: true, fnLocked: false, secureInputOn: false)
+        #expect(AgentReducer.reduce(&state, poll).contains(.publish(state.status)))
+        #expect(state.status.actionFailure == failure)
+        #expect(AgentReducer.reduce(&state, poll).isEmpty)
+
+        let clear = AgentReducer.reduce(&state, .actionFailureChanged(nil))
+        #expect(clear == [.publish(state.status)])
+        #expect(state.status.actionFailure == nil)
+        #expect(AgentReducer.reduce(&state, .actionFailureChanged(nil)).isEmpty)
+        #expect(AgentState(config: state.config).status.actionFailure == nil)
+    }
+}

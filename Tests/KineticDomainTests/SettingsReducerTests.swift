@@ -9,8 +9,340 @@ import Testing
         SettingsState(config: config, status: AgentStatus(devices: devices))
     }
 
+    /// Edits reach state only after the repository commits them.
+    @discardableResult
+    private func commit(_ state: inout SettingsState, _ edit: ConfigEdit) -> [SettingsEffect] {
+        var config = state.config
+        edit.apply(to: &config)
+        return SettingsReducer.reduce(&state, .committed(ConfigSnapshot(config: config, history: state.history), change: .edit(edit)))
+    }
+
     private func click(at now: TimeInterval) -> ProfileOpen {
         ProfileOpen(id: UUID(), bundle: "/Kinetic.app", writer: UUID(), clickedAt: now, ready: true)
+    }
+
+    private func testState() -> SettingsState {
+        var state = makeState()
+        state.agentRunning = true
+        state.section = .buttons
+        ConfigEdit.setButtonAction(mouse: "*", button: 3, .rightClick).apply(to: &state.config)
+        var status = AgentStatus(eventTapActive: true, accessibilityGranted: true, devices: [mouse])
+        status.writer = UUID()
+        _ = SettingsReducer.reduce(&state, .statusLoaded(status, live: true))
+        _ = SettingsReducer.reduce(&state, .buttonsScreenAppeared)
+        return state
+    }
+
+    @Test func requestLifecycle() throws {
+        var state = testState()
+        let id = UUID()
+        let intent = SettingsIntent.testButton(mouse: "*", button: 3, expected: .rightClick, id: id, now: 10)
+        #expect(SettingsReducer.reduce(&state, .testButton(mouse: "*", button: 3, expected: .mute, id: id, now: 10)).isEmpty)
+        _ = SettingsReducer.reduce(&state, .selectMouse(mouse.key))
+        #expect(SettingsReducer.reduce(&state, intent).isEmpty)
+        _ = SettingsReducer.reduce(&state, .selectMouse("*"))
+        let effects = SettingsReducer.reduce(&state, intent)
+        var reply = try #require(state.buttonTest)
+        #expect(effects == [.beginButtonTest(reply)])
+        let secondEffects = SettingsReducer.reduce(&state, intent)
+        #expect(secondEffects.isEmpty)
+        reply.phase = .ready
+        #expect(SettingsReducer.reduce(&state, .testChanged(reply)) == [.confirmButtonTest(id)])
+        reply.phase = .confirmed
+        #expect(SettingsReducer.reduce(&state, .testChanged(reply)) == [.stopLearning])
+        #expect(!state.isIdentifyingButtons)
+        reply.phase = .sent
+        #expect(SettingsReducer.reduce(&state, .testChanged(reply)) == [.finishButtonTest(id), .startLearning])
+        reply.phase = .armed(armedAt: 12)
+        #expect(SettingsReducer.reduce(&state, .testChanged(reply)).isEmpty)
+        #expect(state.buttonTest?.phase == .sent)
+        let newerID = UUID()
+        _ = SettingsReducer.reduce(&state, .testButton(mouse: "*", button: 3, expected: .rightClick, id: newerID, now: 15))
+        _ = SettingsReducer.reduce(&state, .testChanged(reply))
+        _ = SettingsReducer.reduce(&state, .testUnavailable(id))
+        #expect(state.buttonTest?.id == newerID)
+        _ = SettingsReducer.reduce(&state, .testUnavailable(newerID))
+        #expect(state.buttonTest?.phase == .unavailable)
+        #expect(state.buttonTestMessage == "No result received")
+
+        let base = testState().config
+        var paused = base
+        paused.paused = true
+        for invalidation: SettingsIntent in [
+            .buttonsScreenDisappeared, .selectSection(.pointer, now: 1), .selectMouse(mouse.key),
+            .committed(ConfigSnapshot(config: paused), change: .edit(.setPaused(true))),
+            .agentQuitByUser, .restartAgent, .presentOnboarding, .statusLoaded(AgentStatus()),
+            .committed(ConfigSnapshot(), change: .replace(KineticConfig(), kind: .reset, expected: ConfigSnapshot(config: base))),
+        ] {
+            var active = testState()
+            _ = SettingsReducer.reduce(&active, intent)
+            let cancellation = SettingsReducer.reduce(&active, invalidation)
+            #expect(cancellation.first == .cancelButtonTest(id))
+            #expect(active.buttonTest == nil)
+        }
+    }
+
+    @Test func cancelledRequestNeverConfirmsAfterFailedPersistence() throws {
+        for detach in [false, true] {
+            var state = testState()
+            let id = UUID()
+            let intent = SettingsIntent.testButton(mouse: "*", button: 3, expected: .rightClick, id: id, now: 10)
+            _ = SettingsReducer.reduce(&state, intent)
+            var reply = try #require(state.buttonTest)
+            let cancellation: SettingsIntent = detach ? .buttonsScreenDisappeared : .cancelButtonTest
+            #expect(SettingsReducer.reduce(&state, cancellation).first == .cancelButtonTest(id))
+            // The first cancellation attempt failed, so the next successful read still returns ready.
+            reply.phase = .ready
+            let effects = SettingsReducer.reduce(&state, .testChanged(reply))
+            #expect(!effects.contains(.confirmButtonTest(id)))
+            #expect(state.buttonTestCancellationID == id)
+        }
+    }
+
+    @Test func cancellationStopsWakeRetriesEvenAfterLeavingButtons() throws {
+        for detach in [false, true] {
+            var state = testState()
+            let id = UUID()
+            let intent = SettingsIntent.testButton(mouse: "*", button: 3, expected: .rightClick, id: id, now: 10)
+            _ = SettingsReducer.reduce(&state, intent)
+            var reply = try #require(state.buttonTest)
+            reply.phase = .confirmed
+            _ = SettingsReducer.reduce(&state, .testChanged(reply))
+            #expect(state.shouldWakeButtonTest(reply))
+            _ = SettingsReducer.reduce(&state, detach ? .buttonsScreenDisappeared : .cancelButtonTest)
+            #expect(!state.shouldWakeButtonTest(reply))
+            reply.phase = .cancelling(armedAt: 12)
+            #expect(state.shouldWakeButtonTest(reply))
+        }
+    }
+
+    private func profileTest() throws -> (SettingsState, BindingTest) {
+        var state = testState()
+        ConfigEdit.setButtonAction(mouse: mouse.key, button: 3, .mute).apply(to: &state.config)
+        _ = SettingsReducer.reduce(&state, .testButton(mouse: "*", button: 3, expected: .rightClick, id: UUID(), now: 10))
+        return (state, try #require(state.buttonTest))
+    }
+
+    @Test(arguments: [false, true]) func manualCancellationSurvivesLateArm(alreadyArmed: Bool) throws {
+        var (state, test) = try profileTest()
+        let id = test.id
+        test.phase = .ready
+        #expect(SettingsReducer.reduce(&state, .testChanged(test)) == [.confirmButtonTest(id)])
+        test.phase = .confirmed
+        #expect(SettingsReducer.reduce(&state, .testChanged(test)) == [.stopLearning])
+        let confirmed = test
+        test.phase = .armed(armedAt: 12)
+        if alreadyArmed { _ = SettingsReducer.reduce(&state, .testChanged(test)) }
+        #expect(SettingsReducer.reduce(&state, .cancelButtonTest) == [.cancelButtonTest(id)])
+        #expect(!state.shouldWakeButtonTest(confirmed))
+
+        func checkWaiting(_ phase: BindingTest.Phase) {
+            #expect(state.buttonTestCancellationID == id)
+            #expect(state.buttonTestCancellationMessage == "Waiting for the previous test to end. Its action may still run. Wait before pressing a mouse button.")
+            #expect(state.buttonTestAction == .rightClick && state.buttonTest?.phase == phase)
+            #expect(!state.isIdentifyingButtons && !state.canTestButton(3))
+        }
+        checkWaiting(alreadyArmed ? test.phase : .confirmed)
+        #expect(SettingsReducer.reduce(&state, .testChanged(test)).isEmpty)
+        checkWaiting(test.phase)
+        let armed = state
+        for claimed in [false, true] {
+            state = armed
+            test.phase = claimed ? .running(startedAt: 13) : .cancelling(armedAt: 12)
+            #expect(SettingsReducer.reduce(&state, .testChanged(test)).isEmpty)
+            checkWaiting(test.phase)
+            #expect(state.shouldWakeButtonTest(test) == !claimed)
+            test.phase = claimed ? .sent : .cancelled
+            #expect(SettingsReducer.reduce(&state, .testChanged(test)) == [.finishButtonTest(id), .startLearning])
+            #expect(state.buttonTestCancellationMessage == nil && state.buttonTestCancellationID == nil)
+            #expect(state.buttonTestMessage == (claimed ? "Sent" : "Cancelled"))
+            #expect(SettingsReducer.reduce(&state, .testChanged(test)).isEmpty)
+        }
+    }
+
+    @Test func profileSwitchWaitsForTest() throws {
+        for alreadyArmed in [true, false] {
+            var (state, reply) = try profileTest()
+            let id = reply.id
+            reply.phase = .ready
+            #expect(SettingsReducer.reduce(&state, .testChanged(reply)) == [.confirmButtonTest(id)])
+            reply.phase = .confirmed
+            #expect(SettingsReducer.reduce(&state, .testChanged(reply)) == [.stopLearning])
+            reply.phase = .armed(armedAt: 12)
+            if alreadyArmed { _ = SettingsReducer.reduce(&state, .testChanged(reply)) }
+            #expect(SettingsReducer.reduce(&state, .selectMouse(mouse.key, now: 1)) == [.cancelButtonTest(id), .discardProfile(1)])
+            #expect(state.selectedMouseKey == mouse.key)
+            func checkWaiting() {
+                #expect(state.buttonTestCancellationMessage == "Waiting for the previous test to end. Its action may still run. Wait before pressing a mouse button.")
+                #expect(state.buttonTest == nil && state.buttonTestAction == nil)
+                #expect(state.buttonTestCancellationID == id)
+                #expect(!state.isIdentifyingButtons && !state.canTestButton(3))
+            }
+            checkWaiting()
+            let mute = SettingsIntent.testButton(mouse: mouse.key, button: 3, expected: .mute, id: UUID(), now: 13)
+            #expect(SettingsReducer.reduce(&state, mute).isEmpty)
+            #expect(SettingsReducer.reduce(&state, .selectMouse("*", now: 2)) == [.discardProfile(2)])
+            checkWaiting()
+            for intent: SettingsIntent in [.buttonsScreenDisappeared, .buttonsScreenAppeared, .testChanged(reply)] {
+                #expect(SettingsReducer.reduce(&state, intent).isEmpty)
+                checkWaiting()
+            }
+            reply.phase = .running(startedAt: 13)
+            #expect(SettingsReducer.reduce(&state, .testChanged(reply)).isEmpty)
+            checkWaiting()
+            reply.phase = .sent
+            #expect(SettingsReducer.reduce(&state, .testChanged(reply)) == [.finishButtonTest(id), .startLearning])
+            #expect(state.canTestButton(3) && state.buttonTestMessage == nil)
+        }
+    }
+
+    @Test func profileCancellationCleanup() throws {
+        var (snapshot, reply) = try profileTest()
+        let id = reply.id
+        var early = snapshot
+        let effects = SettingsReducer.reduce(&early, .selectMouse(mouse.key, now: 1))
+        #expect(effects == [.cancelButtonTest(id), .discardProfile(1), .stopLearning])
+        reply.phase = .cancelled
+        #expect(SettingsReducer.reduce(&early, .testChanged(reply)) == [.finishButtonTest(id), .startLearning])
+        #expect(early.isIdentifyingButtons)
+
+        reply.phase = .armed(armedAt: 12)
+        _ = SettingsReducer.reduce(&snapshot, .testChanged(reply))
+        _ = SettingsReducer.reduce(&snapshot, .selectMouse(mouse.key))
+        #expect(SettingsReducer.reduce(&snapshot, .testUnavailable(id, missingResult: false)).isEmpty)
+        #expect(snapshot.buttonTestCancellationID == id)
+        for visible in [true, false] {
+            for phase: BindingTest.Phase in [.cancelled, .expired, .unavailable] {
+                var state = snapshot
+                if !visible { _ = SettingsReducer.reduce(&state, .buttonsScreenDisappeared) }
+                if phase == .cancelled {
+                    reply.phase = .cancelling(armedAt: 12)
+                    #expect(SettingsReducer.reduce(&state, .testChanged(reply)).isEmpty)
+                    #expect(state.buttonTestCancellationID == id)
+                }
+                reply.phase = phase
+                let timeout = phase == .unavailable
+                let intent: SettingsIntent = timeout ? .testUnavailable(id) : .testChanged(reply)
+                var expected: [SettingsEffect] = timeout ? [.cancelButtonTest(id)] : []
+                expected.append(.finishButtonTest(id))
+                if visible { expected.append(.startLearning) }
+                #expect(SettingsReducer.reduce(&state, intent) == expected)
+                #expect(state.buttonTestCancellationID == nil && state.buttonTestCancellationMessage == nil)
+                #expect(state.buttonTestMessage == nil && state.buttonTest == nil)
+                #expect(SettingsReducer.reduce(&state, intent).isEmpty)
+                #expect(state.isIdentifyingButtons == visible)
+                if !visible {
+                    #expect(SettingsReducer.reduce(&state, .buttonsScreenAppeared) == [.startLearning])
+                }
+                #expect(state.canTestButton(3))
+            }
+        }
+    }
+
+    @Test func unreadConfirmedClickBoundary() throws {
+        var (state, test) = try profileTest()
+        test.phase = .ready
+        #expect(SettingsReducer.reduce(&state, .testChanged(test)) == [.confirmButtonTest(test.id)])
+        test.phase = .confirmed
+        #expect(SettingsReducer.reduce(&state, .testChanged(test)) == [.stopLearning])
+        let early = test.deadline + BindingTest.handshake
+        let bound = early + BindingTest.armLifetime
+        #expect(state.buttonTestCancellationID == nil)
+        #expect(!state.shouldTimeOutButtonTest(test, now: early))
+        #expect(!state.shouldTimeOutButtonTest(test, now: bound - 1))
+        #expect(state.shouldTimeOutButtonTest(test, now: bound))
+        #expect(SettingsReducer.reduce(&state, .testUnavailable(test.id)) == [
+            .cancelButtonTest(test.id), .finishButtonTest(test.id), .startLearning
+        ])
+        #expect(state.buttonTestMessage == "No result received" && state.buttonTestCancellationID == nil)
+        #expect(SettingsReducer.reduce(&state, .testUnavailable(test.id)).isEmpty)
+
+        _ = SettingsReducer.reduce(&state, .selectMouse(mouse.key))
+        _ = SettingsReducer.reduce(&state, .testButton(mouse: mouse.key, button: 3, expected: .mute, id: UUID(), now: 10))
+        var mute = try #require(state.buttonTest)
+        mute.phase = .confirmed
+        _ = SettingsReducer.reduce(&state, .testChanged(mute))
+        #expect(state.shouldTimeOutButtonTest(mute, now: early))
+    }
+
+    @Test func profileCleanupBoundary() throws {
+        for phase: BindingTest.Phase in [.armed(armedAt: 12), .cancelling(armedAt: 12), .confirmed, .running(startedAt: 13)] {
+            var (state, test) = try profileTest()
+            test.phase = phase
+            _ = SettingsReducer.reduce(&state, .testChanged(test))
+            _ = SettingsReducer.reduce(&state, .selectMouse(mouse.key))
+            let bound = test.deadline + BindingTest.handshake + (phase == .confirmed ? BindingTest.armLifetime : 0)
+            #expect(!state.shouldTimeOutButtonTest(test, now: bound - 1))
+            #expect(state.shouldTimeOutButtonTest(test, now: bound))
+            let effects = SettingsReducer.reduce(&state, .testUnavailable(test.id))
+            #expect(effects == [.cancelButtonTest(test.id), .finishButtonTest(test.id), .startLearning])
+            #expect(!state.shouldTimeOutButtonTest(test, now: bound))
+            #expect(state.buttonTestCancellationID == nil && state.canTestButton(3))
+        }
+    }
+
+    @Test func profileCancellationIsolation() throws {
+        var (state, old) = try profileTest()
+        _ = SettingsReducer.reduce(&state, .selectMouse(mouse.key))
+        old.phase = .cancelled
+        _ = SettingsReducer.reduce(&state, .testChanged(old))
+        var mute = BindingTest(id: UUID(), writer: old.writer, mouse: mouse.key, button: 3, issued: 20)
+        let intent = SettingsIntent.testButton(mouse: mouse.key, button: 3, expected: .mute, id: mute.id, now: 20)
+        #expect(SettingsReducer.reduce(&state, intent) == [.beginButtonTest(mute)])
+        #expect(state.buttonTestAction == .mute)
+        mute.phase = .ready
+        #expect(SettingsReducer.reduce(&state, .testChanged(mute)) == [.confirmButtonTest(mute.id)])
+        #expect(SettingsReducer.reduce(&state, .testChanged(mute)).isEmpty)
+        mute.phase = .sent
+        #expect(SettingsReducer.reduce(&state, .testChanged(mute)) == [.finishButtonTest(mute.id)])
+        #expect(state.buttonTestMessage == "Sent")
+
+        _ = SettingsReducer.reduce(&state, .selectMouse("*"))
+        let id = UUID()
+        _ = SettingsReducer.reduce(&state, .testButton(mouse: "*", button: 3, expected: .rightClick, id: id, now: 30))
+        var current = try #require(state.buttonTest)
+        _ = SettingsReducer.reduce(&state, .selectMouse(mouse.key))
+        #expect(SettingsReducer.reduce(&state, .testUnavailable(old.id)).isEmpty)
+        #expect(SettingsReducer.reduce(&state, .testUnavailable(UUID())).isEmpty)
+        for stale in [
+            old, mute,
+            BindingTest(id: UUID(), writer: old.writer, mouse: "*", button: 3, issued: 30, phase: .cancelled),
+            BindingTest(id: id, writer: UUID(), mouse: "*", button: 3, issued: 30, phase: .cancelled),
+            BindingTest(id: id, writer: old.writer, mouse: mouse.key, button: 3, issued: 30, phase: .cancelled),
+            BindingTest(id: id, writer: old.writer, mouse: "*", button: 4, issued: 30, phase: .cancelled),
+            BindingTest(id: id, writer: old.writer, mouse: "*", button: 3, issued: 31, phase: .cancelled),
+        ] {
+            #expect(!state.acceptsButtonTestUpdate(stale))
+            #expect(SettingsReducer.reduce(&state, .testChanged(stale)).isEmpty)
+            #expect(state.buttonTestCancellationID == id)
+            #expect(!state.canTestButton(3) && !state.isIdentifyingButtons)
+        }
+        current.phase = .cancelled
+        #expect(SettingsReducer.reduce(&state, .testChanged(current)) == [.finishButtonTest(id), .startLearning])
+        #expect(state.canTestButton(3))
+    }
+
+    @Test func buttonsPresentation() throws {
+        var state = testState()
+        #expect(!state.canTestButton(0))
+        #expect(!state.canTestButton(2))
+        #expect(state.canTestButton(3))
+        commit(&state, .setPaused(true))
+        #expect(!state.canTestButton(3))
+        #expect(state.isIdentifyingButtons)
+        commit(&state, .setPaused(false))
+        let id = UUID()
+        _ = SettingsReducer.reduce(&state, .testButton(mouse: "*", button: 3, expected: .rightClick, id: id, now: 1))
+        #expect(!state.canTestButton(3))
+        #expect(state.buttonTestMessage == "Waiting for Kinetic Agent")
+        var reply = try #require(state.buttonTest)
+        reply.phase = .armed(armedAt: 2)
+        _ = SettingsReducer.reduce(&state, .testChanged(reply))
+        #expect(reply.targetInstructions == "Move the pointer to the target, then press Back (button 4) within 10 seconds. Other buttons work normally.")
+        #expect(state.buttonTestMessage == "Armed")
+        #expect(!state.isIdentifyingButtons)
+        _ = SettingsReducer.reduce(&state, .statusLoaded(AgentStatus(), live: false))
+        #expect(!state.canTestButton(3))
     }
 
     @Test func liveProfileOnly() {
@@ -647,5 +979,113 @@ import Testing
         _ = SettingsReducer.reduce(&state, .agentQuitByUser)
         _ = SettingsReducer.reduce(&state, .agentObserved(isRunning: true, registration: .enabled))
         #expect(state.recovery == AgentRecovery())
+    }
+}
+
+extension SettingsReducerTests {
+    @Test func desktopGuidance() {
+        #expect(ActionFailure.desktopDisabled(1).guidance == "Turn on ‘Switch to Desktop 1’ in System Settings → Keyboard → Keyboard Shortcuts → Mission Control. Then try again.")
+        #expect(ActionFailure.desktopDisabled(2).guidance == "Turn on ‘Switch to Desktop 2’ in System Settings → Keyboard → Keyboard Shortcuts → Mission Control. Then try again.")
+        #expect(ActionFailure.desktopDisabled(16).guidance == "Turn on ‘Switch to Desktop 16’ in System Settings → Keyboard → Keyboard Shortcuts → Mission Control. Then try again.")
+        #expect(ActionFailure.desktopUnavailable(1).guidance == "Kinetic couldn’t read ‘Switch to Desktop 1’. Check System Settings → Keyboard → Keyboard Shortcuts → Mission Control.")
+        #expect(ActionFailure.desktopUnavailable(2).guidance == "Kinetic couldn’t read ‘Switch to Desktop 2’. Check System Settings → Keyboard → Keyboard Shortcuts → Mission Control.")
+        #expect(ActionFailure.desktopUnavailable(16).guidance == "Kinetic couldn’t read ‘Switch to Desktop 16’. Check System Settings → Keyboard → Keyboard Shortcuts → Mission Control.")
+    }
+
+    @Test func dictationGuidance() {
+        #expect(ActionFailure.shortcutDisabled("Dictation").guidance == "The Dictation shortcut is off. Choose a shortcut in System Settings → Keyboard → Dictation → Shortcut, then try again.")
+        #expect(ActionFailure.shortcutUnavailable("Dictation").guidance == "Kinetic couldn’t read the Dictation shortcut. Check System Settings → Keyboard → Dictation → Shortcut.")
+    }
+
+    @Test func openFailureGuidance() {
+        #expect(ActionFailure.openFailed.guidance == "The macOS open tool failed. Try opening the app from Finder.")
+    }
+
+    @Test func liveActionGuidanceSurvivesSavedMouseChange() {
+        var live = AgentStatus(eventTapActive: true, accessibilityGranted: true, devices: [mouse])
+        live.profile = .shared
+        live.actionFailure = .desktopDisabled(2)
+        var state = makeState()
+        state.section = .keyboard
+        _ = SettingsReducer.reduce(&state, .agentObserved(isRunning: true, registration: .enabled))
+        let refresh = UUID()
+        _ = SettingsReducer.reduce(&state, .beginProfile(refresh, purpose: .refresh, deadline: 2))
+        _ = SettingsReducer.reduce(&state, .confirmProfile(refresh, live, now: 1))
+        #expect(state.liveProfile == .shared)
+        #expect(state.actionGuidance == live.actionFailure?.guidance)
+
+        let edit = ConfigEdit.setPointerSpeed(mouse: mouse.key, 4)
+        #expect(SettingsReducer.reduce(&state, .edit(edit)) == [.persist(edit)])
+        #expect(state.config.mice[mouse.key]?.pointer.speed == 4)
+        #expect(state.liveProfile == .unavailable)
+        #expect(state.actionGuidance == live.actionFailure?.guidance)
+
+        _ = SettingsReducer.reduce(&state, .statusLoaded(live, live: true))
+        #expect(state.liveProfile == .unavailable)
+        #expect(state.actionGuidance == live.actionFailure?.guidance)
+        #expect(state.section == .keyboard && state.selectedMouseKey == KineticConfig.allMiceKey)
+    }
+
+    @Test func liveGuidance() {
+        var live = AgentStatus(eventTapActive: true, accessibilityGranted: true, inputMonitoringGranted: true)
+        live.profile = .noMouse
+        live.actionFailure = .desktopDisabled(2)
+        var state = SettingsState(config: KineticConfig(), status: live)
+        state.section = .keyboard
+        #expect(state.actionGuidance == nil)
+        _ = SettingsReducer.reduce(&state, .agentObserved(isRunning: true, registration: .enabled))
+        _ = SettingsReducer.reduce(&state, .statusLoaded(live))
+        #expect(state.actionGuidance == nil)
+
+        func confirm(_ candidate: AgentStatus) {
+            let id = UUID()
+            _ = SettingsReducer.reduce(&state, .beginProfile(id, purpose: .refresh, deadline: 2))
+            _ = SettingsReducer.reduce(&state, .confirmProfile(id, candidate, now: 1))
+        }
+
+        confirm(live)
+        #expect(state.actionGuidance == live.actionFailure?.guidance)
+        #expect(state.liveProfile == .noMouse)
+        #expect(state.section == .keyboard && state.selectedMouseKey == KineticConfig.allMiceKey)
+
+        _ = SettingsReducer.reduce(&state, .statusLoaded(live, live: false))
+        #expect(state.actionGuidance == nil)
+        confirm(live)
+        let expired = UUID()
+        _ = SettingsReducer.reduce(&state, .beginProfile(expired, purpose: .refresh, deadline: 3))
+        _ = SettingsReducer.reduce(&state, .confirmProfile(expired, live, now: 3))
+        #expect(state.actionGuidance == nil)
+
+        confirm(live)
+        _ = SettingsReducer.reduce(&state, .agentObserved(isRunning: false, registration: .enabled))
+        #expect(state.actionGuidance == nil)
+        _ = SettingsReducer.reduce(&state, .agentObserved(isRunning: true, registration: .enabled))
+        #expect(state.actionGuidance == nil)
+
+        var noPermission = live
+        noPermission.accessibilityGranted = false
+        confirm(noPermission)
+        #expect(state.banner == .needsPermissions && state.actionGuidance == nil)
+        confirm(live)
+        commit(&state, .setPaused(true))
+        var paused = live
+        paused.profile = .paused
+        confirm(paused)
+        #expect(state.liveProfile == .paused && state.actionGuidance == nil)
+        commit(&state, .setPaused(false))
+
+        confirm(live)
+        #expect(state.actionGuidance == live.actionFailure?.guidance)
+        _ = SettingsReducer.reduce(&state, .agentQuitByUser)
+        #expect(state.actionGuidance == nil)
+        _ = SettingsReducer.reduce(&state, .agentObserved(isRunning: true, registration: .enabled))
+        #expect(state.actionGuidance == nil)
+
+        confirm(live)
+        var cleared = live
+        cleared.actionFailure = nil
+        _ = SettingsReducer.reduce(&state, .statusLoaded(cleared, live: true))
+        #expect(state.actionGuidance == nil)
+        #expect(state.liveProfile == .noMouse && state.section == .keyboard)
     }
 }

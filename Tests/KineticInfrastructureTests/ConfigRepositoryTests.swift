@@ -996,3 +996,46 @@ import Testing
         #expect(restored == config)
     }
 }
+
+extension ConfigRepositoryTests {
+    @Test func statusCompatibility() throws {
+        struct LegacyStatus: Decodable {
+            let writer: UUID?
+            let writerPID: Int32?
+            let requestID: UUID?
+            let profile: MouseProfileUse?
+            let eventTapActive: Bool
+        }
+
+        let repository = makeRepository()
+        defer { try? FileManager.default.removeItem(at: repository.directory) }
+        try repository.update(.setFKeyMode(.standard))
+        let configFile = repository.directory.appendingPathComponent("config.json")
+        let configBytes = try Data(contentsOf: configFile)
+        let statusFile = repository.directory.appendingPathComponent("status.json")
+
+        let oldJSON = #"{"eventTapActive":true,"accessibilityGranted":true,"inputMonitoringGranted":true,"devices":[],"fnLocked":false,"secureInputOn":false}"#
+        try Data(oldJSON.utf8).write(to: statusFile)
+        var status = repository.loadStatus()
+        #expect(status.eventTapActive && status.actionFailure == nil)
+
+        status.writer = UUID()
+        status.writerPID = 42
+        status.requestID = UUID()
+        status.profile = .noMouse
+        status.actionFailure = .desktopDisabled(2)
+        try repository.saveStatus(status)
+        #expect(repository.loadStatus() == status)
+        let oldReader = try JSONDecoder().decode(LegacyStatus.self, from: Data(contentsOf: statusFile))
+        #expect(oldReader.writer == status.writer && oldReader.writerPID == 42)
+        #expect(oldReader.requestID == status.requestID && oldReader.profile == .noMouse && oldReader.eventTapActive)
+
+        status.requestID = UUID()
+        try repository.saveStatus(status)
+        #expect(repository.loadStatus() == status)
+        status.actionFailure = nil
+        try repository.saveStatus(status)
+        #expect(repository.loadStatus() == status)
+        #expect(try Data(contentsOf: configFile) == configBytes)
+    }
+}

@@ -10,6 +10,7 @@ public struct AgentState: Equatable, Sendable {
     public var fnLocked = false
     public var secureInputOn = false
     public var publishedStatus: AgentStatus?
+    public var actionFailure: ActionFailure?
 
     public init(config: KineticConfig, history: HistoryControls = .init()) {
         self.config = config
@@ -26,6 +27,7 @@ public struct AgentState: Equatable, Sendable {
             secureInputOn: secureInputOn
         )
         status.profile = profile
+        status.actionFailure = actionFailure
         return status
     }
 
@@ -59,6 +61,7 @@ public enum AgentIntent: Sendable {
     case devicesChanged([DeviceInfo])
     case reapplyRequested
     case statusObserved(accessibility: Bool, inputMonitoring: Bool, tapActive: Bool, fnLocked: Bool, secureInputOn: Bool)
+    case actionFailureChanged(ActionFailure?)
     case permissionRequested(Permission)
     case appRemoved
     case menu(MenuBarCommand)
@@ -132,6 +135,11 @@ public enum AgentReducer: Reducer {
             return (lockChanged ? [apply(state, force: false)] : [])
                 + (menuChanged ? [.renderMenu] : [])
                 + publishIfChanged(&state)
+
+        case let .actionFailureChanged(failure):
+            guard state.actionFailure != failure else { return [] }
+            state.actionFailure = failure
+            return publishIfChanged(&state)
 
         case let .permissionRequested(permission):
             return [.requestPermission(permission)]

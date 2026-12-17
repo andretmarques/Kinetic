@@ -5,15 +5,17 @@ struct AgentProblemBanner: View {
     @Environment(SettingsStore.self) private var store
 
     var body: some View {
-        if let banner = store.state.banner {
+        let banner = store.state.banner
+        if let message = banner?.message ?? store.state.actionGuidance {
             HStack(spacing: 10) {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .foregroundStyle(.orange)
-                Text(banner.message)
+                Text(message)
                     .font(.callout)
-                    .lineLimit(2)
+                    .lineLimit(banner == nil ? nil : 2)
+                    .fixedSize(horizontal: false, vertical: banner == nil)
                 Spacer()
-                if banner != .startupOff(.notRegistered) {
+                if let banner, banner != .startupOff(.notRegistered) {
                     Button(banner.actionTitle) {
                         store.send(banner.intent)
                     }
