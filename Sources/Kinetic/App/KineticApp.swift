@@ -20,9 +20,11 @@ struct KineticApp: App {
         _store = State(initialValue: store)
         _effects = State(initialValue: effects)
         let installed = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
-        _updates = State(initialValue: UpdateMonitor(installed: installed ?? "Unknown") {
+        let updates = UpdateMonitor(installed: installed ?? "Unknown") {
             await effects.relaunchAfterUpdate()
-        })
+        }
+        effects.isInstalling = { updates.isInstalling }
+        _updates = State(initialValue: updates)
     }
 
     var body: some Scene {

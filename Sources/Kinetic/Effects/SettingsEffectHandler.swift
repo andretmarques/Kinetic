@@ -16,6 +16,9 @@ final class SettingsEffectHandler {
     private var profileTimeout: Task<Void, Never>?
     private var profileProof: (nonce: UUID, writer: UUID)?
 
+    /// A repair relaunch would quit Settings and drop a running install.
+    var isInstalling: () -> Bool = { false }
+
     private var uptime: TimeInterval { ProcessInfo.processInfo.systemUptime }
 
     init(store: SettingsStore, repository: ConfigRepository) {
@@ -216,7 +219,7 @@ final class SettingsEffectHandler {
     }
 
     private func repairAgent(mayRelaunch: Bool, mayRegister: Bool) {
-        if mayRelaunch && agent.relaunchAppIfAllowed(onFailure: { [store] in store.send(.repairFinished(didRegister: false)) }) {
+        if mayRelaunch && !isInstalling() && agent.relaunchAppIfAllowed(onFailure: { [store] in store.send(.repairFinished(didRegister: false)) }) {
             return
         }
         guard mayRegister else {

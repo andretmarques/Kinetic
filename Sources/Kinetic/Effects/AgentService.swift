@@ -95,11 +95,14 @@ final class AgentService {
         configuration.createsNewApplicationInstance = true
         NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: configuration) { _, error in
             let didOpen = error == nil
-            DispatchQueue.main.async {
-                if didOpen {
-                    NSApp.terminate(nil)
-                } else {
-                    onFailure()
+            // Not the main queue: a quit that waits on a Task there would block the queue the Task needs.
+            RunLoop.main.perform {
+                MainActor.assumeIsolated {
+                    if didOpen {
+                        NSApp.terminate(nil)
+                    } else {
+                        onFailure()
+                    }
                 }
             }
         }
