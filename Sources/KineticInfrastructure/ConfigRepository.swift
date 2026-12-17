@@ -21,6 +21,48 @@ public enum ConfigImportError: LocalizedError {
 /// config edits and lets Settings read status and consume a shortcut in the same transaction.
 public struct ConfigRepository: Sendable {
     public let directory: URL
+    private let uptime: @Sendable () -> UInt64
+
+    private struct TestRecord: Codable {
+        var test: BindingTest
+        let expected: KineticAction
+        let configRevision: ConfigRevision
+    }
+
+    private struct ConfigRevision: Codable, Equatable {
+        let device: dev_t
+        let inode: ino_t
+        let birthSeconds: Int
+        let birthNanoseconds: Int
+        let changeSeconds: Int
+        let changeNanoseconds: Int
+
+        init(_ file: stat) {
+            device = file.st_dev
+            inode = file.st_ino
+            birthSeconds = file.st_birthtimespec.tv_sec
+            birthNanoseconds = file.st_birthtimespec.tv_nsec
+            changeSeconds = file.st_ctimespec.tv_sec
+            changeNanoseconds = file.st_ctimespec.tv_nsec
+        }
+    }
+
+    private func configRevision() -> ConfigRevision? {
+        let descriptor = open(configURL.path, O_RDONLY | O_NONBLOCK)
+        guard descriptor >= 0 else { return nil }
+        defer { close(descriptor) }
+        var file = stat()
+        guard fstat(descriptor, &file) == 0, (file.st_mode & S_IFMT) == S_IFREG else { return nil }
+        return ConfigRevision(file)
+    }
+
+    private func configForTest(at revision: ConfigRevision) throws -> KineticConfig? {
+        guard configRevision() == revision else { return nil }
+        let config = try Self.decodeProfileConfig(from: Data(contentsOf: configURL))
+        return configRevision() == revision ? config : nil
+    }
+
+    private var testURL: URL { directory.appendingPathComponent(".binding-test.json") }
     private let profileAgentPIDs: @Sendable () -> [Int32]
 
     private var configURL: URL { directory.appendingPathComponent("config.json") }
@@ -35,7 +77,11 @@ public struct ConfigRepository: Sendable {
         })
     }
 
-    init(directory: URL, profileAgentPIDs: @escaping @Sendable () -> [Int32]) {
+    init(
+        directory: URL, profileAgentPIDs: @escaping @Sendable () -> [Int32],
+        uptime: @escaping @Sendable () -> UInt64 = { DispatchTime.now().uptimeNanoseconds }
+    ) {
+        self.uptime = uptime
         self.directory = directory
         self.profileAgentPIDs = profileAgentPIDs
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -76,9 +122,22 @@ public struct ConfigRepository: Sendable {
     @discardableResult
     public func update(_ edit: ConfigEdit) throws -> KineticConfig {
         try withExclusiveLock {
-            var config = loadConfigLocked()
+            let previous = loadConfigLocked()
+            var config = previous
             edit.apply(to: &config)
             try Self.encoder.encode(config).write(to: configURL, options: .atomic)
+            if config != previous, var record = loadTestRecord() {
+                switch record.test.phase {
+                case .requested, .ready, .confirmed:
+                    record.test.phase = .unavailable
+                case let .armed(tick):
+                    record.test.phase = .cancelling(armedAt: tick)
+                default:
+                    return config
+                }
+                // The committed file revision already invalidated this request.
+                try? Self.writeAtomically(record, to: testURL)
+            }
             return config
         }
     }
@@ -110,6 +169,147 @@ public struct ConfigRepository: Sendable {
     public func hasLiveProfileWriter(_ status: AgentStatus) -> Bool {
         guard status.writer != nil, let pid = status.writerPID else { return false }
         return profileAgentPIDs() == [pid]
+    }
+
+    public func beginTest(_ test: BindingTest, expected: KineticConfig) throws -> Bool {
+        try withExclusiveLock {
+            let time = uptime()
+            guard test.phase == .requested, test.issued <= time, time < test.deadline,
+                  let revision = configRevision(), let config = try configForTest(at: revision), config == expected,
+                  let action = validatedTestAction(test, config: config) else { return false }
+            if let current = loadTestRecord()?.test, current.writer == test.writer, !current.phase.isSettled {
+                let deadline = current.deadline
+                if current.issued <= time, time < deadline || time - deadline < BindingTest.handshake {
+                    return false
+                }
+            }
+            try Self.writeAtomically(TestRecord(test: test, expected: action, configRevision: revision), to: testURL)
+            return true
+        }
+    }
+
+    public func readTest(_ id: UUID) throws -> BindingTest? {
+        try withExclusiveLock {
+            guard let test = loadTestRecord()?.test, test.id == id, test.issued <= uptime(),
+                  let status = try? readStatus(), status.writer == test.writer,
+                  hasLiveProfileWriter(status) else { return nil }
+            return test
+        }
+    }
+
+    public func advanceTest(_ old: BindingTest, to phase: BindingTest.Phase) throws -> Bool {
+        try withExclusiveLock {
+            guard var record = loadTestRecord(), record.test == old, old.issued <= uptime(),
+                  let status = try? readStatus(), status.writer == old.writer, hasLiveProfileWriter(status) else { return false }
+            switch (old.phase, phase) {
+            case (.requested, .ready), (.ready, .confirmed):
+                guard try validate(record), uptime() < old.deadline else { return false }
+            case (.armed, .expired), (.cancelling, .expired), (.cancelling, .cancelled):
+                break
+            case (.running, .sent), (.running, .ignored), (.running, .failed):
+                guard uptime() < old.deadline else { return false }
+            case (_, .unavailable) where !old.phase.isSettled:
+                break
+            default:
+                return false
+            }
+            record.test.phase = phase
+            try Self.writeAtomically(record, to: testURL)
+            return true
+        }
+    }
+
+    public func requestCancellation(_ id: UUID, writer: UUID) throws -> BindingTest? {
+        try withExclusiveLock {
+            guard var record = loadTestRecord(), record.test.id == id, record.test.writer == writer,
+                  record.test.phase.canCancel else { return nil }
+            if case let .armed(tick) = record.test.phase {
+                record.test.phase = .cancelling(armedAt: tick)
+            } else {
+                record.test.phase = .cancelled
+            }
+            try Self.writeAtomically(record, to: testURL)
+            return record.test
+        }
+    }
+
+    /// The tap enters without its state lock. It takes that lock only after this nonblocking file lock.
+    public func recordClaim(_ armed: BindingTest, route: (() -> Bool) -> Void) {
+        try? withExclusiveLock(nonblocking: true) {
+            guard case let .armed(tick) = armed.phase, var record = loadTestRecord(), record.test == armed,
+                  record.expected.category == .mouse,
+                  let status = try? readStatus(), status.writer == armed.writer,
+                  status.eventTapActive, status.accessibilityGranted else { return }
+            route {
+                let now = uptime()
+                guard record.test == armed, tick <= now, now < armed.deadline,
+                      configRevision() == record.configRevision else { return false }
+                record.test.phase = .running(startedAt: now)
+                return (try? Self.writeAtomically(record, to: testURL)) != nil
+            }
+        }
+    }
+
+    public func takeTest(
+        _ confirmed: BindingTest, tapUsable: () -> Bool = { true },
+        install: (BindingTest, KineticAction) -> Bool
+    ) throws -> KineticAction? {
+        try withExclusiveLock {
+            guard var record = loadTestRecord(), record.test == confirmed, confirmed.phase == .confirmed,
+                  confirmed.issued <= uptime(),
+                  let config = try configForTest(at: record.configRevision),
+                  let action = validatedTestAction(confirmed, config: config), action == record.expected,
+                  tapUsable() else { return nil }
+            let tick = uptime()
+            guard tick < confirmed.deadline else { return nil }
+            record.test.phase = action.category == .mouse ? .armed(armedAt: tick) : .running(startedAt: tick)
+            try Self.writeAtomically(record, to: testURL)
+            if action.category == .mouse, !install(record.test, action) {
+                record.test.phase = .unavailable
+                do {
+                    try Self.writeAtomically(record, to: testURL)
+                } catch {
+                    unlink(testURL.path)
+                    throw error
+                }
+                return nil
+            }
+            return action
+        }
+    }
+
+    public func removeTest(_ id: UUID, writer: UUID) throws {
+        try withExclusiveLock {
+            guard let test = loadTestRecord()?.test, test.id == id, test.writer == writer,
+                  test.phase.isSettled else { return }
+            if unlink(testURL.path) != 0, errno != ENOENT { throw CocoaError(.fileWriteUnknown) }
+        }
+    }
+
+    private func loadTestRecord() -> TestRecord? {
+        guard let data = try? Data(contentsOf: testURL) else { return nil }
+        guard let record = try? JSONDecoder().decode(TestRecord.self, from: data),
+              (2..<Int.max).contains(record.test.button) else { return nil }
+        let tick: UInt64
+        switch record.test.phase {
+        case let .armed(armedAt), let .cancelling(armedAt): tick = armedAt
+        case let .running(startedAt): tick = startedAt
+        default: tick = record.test.issued
+        }
+        guard record.test.issued <= tick, tick <= uptime() else { return nil }
+        return record
+    }
+
+    private func validate(_ record: TestRecord) throws -> Bool {
+        guard let config = try configForTest(at: record.configRevision) else { return false }
+        return validatedTestAction(record.test, config: config) == record.expected
+    }
+
+    private func validatedTestAction(_ test: BindingTest, config: KineticConfig) -> KineticAction? {
+        guard let status = try? readStatus(), status.writer == test.writer, hasLiveProfileWriter(status),
+              status.eventTapActive, status.accessibilityGranted, config.agentEnabled, !config.paused,
+              test.isSelectable(in: config, devices: status.devices) else { return nil }
+        return test.assignment(in: config)
     }
 
     public func beginProfile(for bundle: URL, writer: UUID, now: TimeInterval) throws -> ProfileOpen {
@@ -248,13 +448,15 @@ public struct ConfigRepository: Sendable {
         return encoder
     }
 
-    private func withExclusiveLock<Result>(_ body: () throws -> Result) throws -> Result {
+    private func withExclusiveLock<Result>(
+        nonblocking: Bool = false, _ body: () throws -> Result
+    ) throws -> Result {
         let descriptor = open(lockURL.path, O_CREAT | O_RDWR, 0o644)
         guard descriptor >= 0 else {
             throw CocoaError(.fileWriteUnknown)
         }
         defer { close(descriptor) }
-        guard flock(descriptor, LOCK_EX) == 0 else { throw CocoaError(.fileWriteUnknown) }
+        guard flock(descriptor, nonblocking ? LOCK_EX | LOCK_NB : LOCK_EX) == 0 else { throw CocoaError(.fileWriteUnknown) }
         defer { flock(descriptor, LOCK_UN) }
         return try body()
     }
