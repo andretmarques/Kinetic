@@ -733,9 +733,9 @@ import Testing
             monitor.install()
             await monitor.installation?.value
             guard case .installFailed = monitor.result else {
-            Issue.record("Failure must show")
-            return
-        }
+                Issue.record("Failure must show")
+                return
+            }
             #expect(monitor.release?.tag == "beta-2")
             #expect(!monitor.isInstalling)
             #expect(await attempts.requests.count == attempt)

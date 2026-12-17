@@ -191,18 +191,18 @@ struct GeneralView: View {
             Text("Couldn’t install the update. Try again, or download it from GitHub.")
                 .foregroundStyle(.secondary)
         }
+        let link = Link("View Release on GitHub", destination: release.url)
         if updates.canInstall {
             Button("Install and Relaunch") {
                 updates.install()
             }
             .disabled(updates.isChecking)
             .focused($updateActionFocused)
-            Link("View Release on GitHub", destination: release.url)
+            link
         } else {
             Text("Kinetic can’t replace itself in this folder. Move it to Applications, or download the update from GitHub.")
                 .foregroundStyle(.secondary)
-            Link("View Release on GitHub", destination: release.url)
-                .focused($updateActionFocused)
+            link.focused($updateActionFocused)
         }
     }
 }
