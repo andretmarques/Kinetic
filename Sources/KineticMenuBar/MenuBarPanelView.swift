@@ -15,12 +15,14 @@ final class MenuBarPanelView: NSView {
         static let profileTop = padding + headerHeight + gap
         static let reasonHeight = headerHeight + gap
         static let tilesTop = profileTop + headerHeight * 2 + reasonHeight + headerGap
+        static let sliderTop = tilesTop + CGFloat(rows) * tileSize + CGFloat(rows - 1) * gap + sliderGap
+        static let recoveryTop = sliderTop + sliderRowHeight + gap
+        static let recoveryHeight = headerHeight * 2 + reasonHeight * 2 + gap
     }
 
     static let size = NSSize(
         width: Layout.padding * 2 + CGFloat(Layout.columns) * Layout.tileSize + CGFloat(Layout.columns - 1) * Layout.gap,
-        height: Layout.tilesTop + CGFloat(Layout.rows) * Layout.tileSize + CGFloat(Layout.rows - 1) * Layout.gap
-            + Layout.sliderGap + Layout.sliderRowHeight + Layout.padding
+        height: Layout.recoveryTop + Layout.recoveryHeight + Layout.padding
     )
 
     var onCommand: ((MenuBarCommand) -> Void)?
@@ -36,6 +38,10 @@ final class MenuBarPanelView: NSView {
     private let speedTitle = NSTextField(labelWithString: "Pointer Speed")
     private let speedValue = NSTextField(labelWithString: "")
     private let speedSlider = NSSlider(value: 10, minValue: 1, maxValue: 20, target: nil, action: nil)
+    private var undoButton: RecoveryButton?
+    private var checkpointButton: RecoveryButton?
+    private let recoveryWarning = NSTextField(labelWithString: RecoveryKind.restoreWarning)
+    private let recoveryError = NSTextField(wrappingLabelWithString: "")
     private var model: MenuBarModel?
 
     override var isFlipped: Bool { true }
@@ -45,6 +51,7 @@ final class MenuBarPanelView: NSView {
         setUpHeader()
         setUpProfileRow()
         setUpSpeedRow()
+        setUpRecoveryRows()
     }
 
     @available(*, unavailable)
@@ -68,6 +75,19 @@ final class MenuBarPanelView: NSView {
             speedSlider.doubleValue = model.pointerSpeed
         }
         speedValue.stringValue = model.speedDescription(for: speedSlider.doubleValue)
+
+        if undoButton == nil || undoButton?.recovery != model.history.undo {
+            undoButton?.removeFromSuperview()
+            undoButton = addRecoveryButton("Undo", action: model.history.undo, top: Layout.recoveryTop)
+        }
+        if checkpointButton?.recovery != model.history.checkpoint {
+            checkpointButton?.removeFromSuperview()
+            checkpointButton = model.history.checkpoint.map {
+                addRecoveryButton($0.kind.restoreTitle, action: $0, top: Layout.recoveryTop + Layout.headerHeight + Layout.gap)
+            }
+        }
+        recoveryWarning.isHidden = checkpointButton == nil
+        recoveryError.stringValue = model.menuError ?? ""
 
         createMissingTiles(count: model.tiles.count)
         for (button, tile) in zip(tiles, model.tiles) {
@@ -138,7 +158,7 @@ final class MenuBarPanelView: NSView {
     }
 
     private func setUpSpeedRow() {
-        let top = Self.size.height - Layout.padding - Layout.sliderRowHeight
+        let top = Layout.sliderTop
         let width = Self.size.width - Layout.padding * 2
 
         speedTitle.font = .systemFont(ofSize: 12, weight: .semibold)
@@ -163,6 +183,32 @@ final class MenuBarPanelView: NSView {
         speedSlider.setAccessibilityLabel("Pointer speed")
         speedSlider.frame = NSRect(x: Layout.padding + 28, y: top + 20, width: width - 56, height: 26)
         addSubview(speedSlider)
+    }
+
+    private func setUpRecoveryRows() {
+        let width = Self.size.width - Layout.padding * 2
+        let top = Layout.recoveryTop + Layout.headerHeight * 2 + Layout.gap
+        for (index, label) in [recoveryWarning, recoveryError].enumerated() {
+            label.font = devicesLabel.font
+            label.textColor = .secondaryLabelColor
+            label.frame = NSRect(x: Layout.padding, y: top + CGFloat(index) * Layout.reasonHeight,
+                                 width: width, height: Layout.reasonHeight)
+            addSubview(label)
+        }
+        recoveryWarning.isHidden = true
+    }
+
+    private func addRecoveryButton(_ title: String, action: RecoveryAction?, top: CGFloat) -> RecoveryButton {
+        let button = RecoveryButton(title: title, recovery: action)
+        button.target = self
+        button.action = #selector(restoreSettings(_:))
+        button.frame = NSRect(x: Layout.padding, y: top, width: button.intrinsicContentSize.width, height: Layout.headerHeight)
+        addSubview(button)
+        return button
+    }
+
+    @objc private func restoreSettings(_ sender: RecoveryButton) {
+        if let action = sender.recovery { onCommand?(.restore(action)) }
     }
 
     private func addSymbol(_ name: String, x: CGFloat, y: CGFloat) {
@@ -197,6 +243,23 @@ final class MenuBarPanelView: NSView {
         if !isDragging && speed != model?.pointerSpeed {
             onCommand?(.setPointerSpeed(speed))
         }
+    }
+}
+
+private final class RecoveryButton: NSButton {
+    let recovery: RecoveryAction?
+
+    init(title: String, recovery: RecoveryAction?) {
+        self.recovery = recovery
+        super.init(frame: .zero)
+        self.title = title
+        bezelStyle = .push
+        isEnabled = recovery != nil
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("Not used")
     }
 }
 

@@ -9,6 +9,14 @@ import Testing
         SettingsState(config: config, status: AgentStatus(devices: devices))
     }
 
+    /// Edits reach state only after the repository commits them.
+    @discardableResult
+    private func commit(_ state: inout SettingsState, _ edit: ConfigEdit) -> [SettingsEffect] {
+        var config = state.config
+        edit.apply(to: &config)
+        return SettingsReducer.reduce(&state, .committed(ConfigSnapshot(config: config, history: state.history), change: .edit(edit)))
+    }
+
     private func click(at now: TimeInterval) -> ProfileOpen {
         ProfileOpen(id: UUID(), bundle: "/Kinetic.app", writer: UUID(), clickedAt: now, ready: true)
     }
@@ -57,10 +65,14 @@ import Testing
         #expect(state.buttonTest?.phase == .unavailable)
         #expect(state.buttonTestMessage == "No result received")
 
+        let base = testState().config
+        var paused = base
+        paused.paused = true
         for invalidation: SettingsIntent in [
             .buttonsScreenDisappeared, .selectSection(.pointer, now: 1), .selectMouse(mouse.key),
-            .edit(.setPaused(true)), .agentQuitByUser, .restartAgent, .presentOnboarding,
-            .statusLoaded(AgentStatus()), .resetToDefaults,
+            .committed(ConfigSnapshot(config: paused), change: .edit(.setPaused(true))),
+            .agentQuitByUser, .restartAgent, .presentOnboarding, .statusLoaded(AgentStatus()),
+            .committed(ConfigSnapshot(), change: .replace(KineticConfig(), kind: .reset, expected: ConfigSnapshot(config: base))),
         ] {
             var active = testState()
             _ = SettingsReducer.reduce(&active, intent)
@@ -315,10 +327,10 @@ import Testing
         #expect(!state.canTestButton(0))
         #expect(!state.canTestButton(2))
         #expect(state.canTestButton(3))
-        _ = SettingsReducer.reduce(&state, .edit(.setPaused(true)))
+        commit(&state, .setPaused(true))
         #expect(!state.canTestButton(3))
         #expect(state.isIdentifyingButtons)
-        _ = SettingsReducer.reduce(&state, .edit(.setPaused(false)))
+        commit(&state, .setPaused(false))
         let id = UUID()
         _ = SettingsReducer.reduce(&state, .testButton(mouse: "*", button: 3, expected: .rightClick, id: id, now: 1))
         #expect(!state.canTestButton(3))
@@ -535,11 +547,43 @@ import Testing
         #expect(state.banner == .turnedOff)
     }
 
+    @Test func startupOffObservations() {
+        var config = KineticConfig()
+        config.agentEnabled = false
+        var state = makeState(config: config)
+        state.status.eventTapActive = true
+        let saved = state.snapshot
+
+        for registration in [AgentRegistration.enabled, .requiresApproval, .unavailable, .notRegistered] {
+            for running in [true, false] {
+                let observation = SettingsIntent.agentObserved(isRunning: running, registration: registration)
+                for _ in 0..<4 {
+                    #expect(SettingsReducer.reduce(&state, observation).isEmpty)
+                }
+                #expect(state.registration == registration)
+                #expect(state.agentRunning == running)
+                #expect(state.isListening == running)
+                #expect(state.health == (running ? .active : .notRunning))
+                if registration == .notRegistered && !running {
+                    #expect(state.banner == .turnedOff)
+                } else {
+                    #expect(state.banner == .startupOff(registration))
+                    #expect(SettingsReducer.reduce(&state, .openLoginItems) == [.openLoginItems])
+                }
+                #expect(!state.isAgentEnabled && !state.allowsAutomaticAgentStart)
+                #expect(state.recovery.downPolls == 0)
+                #expect(state.snapshot == saved)
+            }
+        }
+    }
+
     @Test func editsChangeStateAndArePersisted() {
         var state = makeState()
         let effects = SettingsReducer.reduce(&state, .edit(.setPaused(true)))
-        #expect(state.config.paused)
+        #expect(!state.config.paused)
         #expect(effects == [.persist(.setPaused(true))])
+        finishEdit(.setPaused(true), in: &state)
+        #expect(state.config.paused)
     }
 
     @Test func showingSetupAgainNeverOverwritesSettings() {
@@ -573,7 +617,10 @@ import Testing
     @Test func hidingTheSelectedMouseClearsTheSelection() {
         var state = makeState(devices: [mouse])
         _ = SettingsReducer.reduce(&state, .selectMouse(mouse.key))
-        _ = SettingsReducer.reduce(&state, .edit(.setDeviceHidden(key: mouse.key, true)))
+        let edit = ConfigEdit.setDeviceHidden(key: mouse.key, true)
+        #expect(SettingsReducer.reduce(&state, .edit(edit)) == [.persist(edit)])
+        #expect(state.selectedMouseKey == mouse.key)
+        finishEdit(edit, in: &state)
         #expect(state.selectedMouseKey == KineticConfig.allMiceKey)
     }
 
@@ -614,58 +661,195 @@ import Testing
         #expect(effects.contains(.setRegistered(true)))
     }
 
-    @Test func importingKeepsThisMacsAgentSwitchOn() {
-        var file = KineticConfig()
-        file.agentEnabled = false
-        var state = makeState()
-        let effects = SettingsReducer.reduce(&state, .imported(file))
-        #expect(state.config.agentEnabled)
-        #expect(effects == [.persist(.replaceAll(state.config))])
+    private func finishEdit(_ edit: ConfigEdit, in state: inout SettingsState) {
+        var committed = state.config
+        edit.apply(to: &committed)
+        _ = SettingsReducer.reduce(&state, .committed(ConfigSnapshot(config: committed), change: .edit(edit)))
     }
 
-    @Test func importingKeepsThisMacsAgentSwitchOff() {
+    @Test(arguments: [true, false]) func importingKeepsThisMacsAgentSwitch(enabled: Bool) {
+        var file = KineticConfig()
+        file.agentEnabled = !enabled
         var config = KineticConfig()
-        config.agentEnabled = false
+        config.agentEnabled = enabled
         var state = makeState(config: config)
-        let effects = SettingsReducer.reduce(&state, .imported(KineticConfig()))
-        #expect(!state.config.agentEnabled)
-        #expect(state.banner == .turnedOff)
-        #expect(effects == [.persist(.replaceAll(state.config))])
+        let shown = state.snapshot
+        let change = ConfigChange.replace(file, kind: .importSettings, expected: shown)
+        let effects = SettingsReducer.reduce(&state, .imported(file, expected: shown))
+        #expect(effects == [.commit(change)])
+        #expect(state.config == config)
+        file.agentEnabled = enabled
+        file.onboardingDone = true
+        _ = SettingsReducer.reduce(&state, .committed(ConfigSnapshot(config: file), change: change))
+        #expect(state.config.agentEnabled == enabled)
+        if !enabled { #expect(state.banner == .turnedOff) }
     }
 
     @Test func resettingKeepsATurnedOffAgentOff() {
         var config = KineticConfig()
         config.agentEnabled = false
         var state = makeState(config: config)
-        let effects = SettingsReducer.reduce(&state, .resetToDefaults)
+        let shown = state.snapshot
+        let change = ConfigChange.replace(KineticConfig(), kind: .reset, expected: shown)
+        let effects = SettingsReducer.reduce(&state, .resetToDefaults(expected: shown))
+        #expect(effects == [.commit(change)])
+        config.onboardingDone = true
+        _ = SettingsReducer.reduce(&state, .committed(ConfigSnapshot(config: config), change: change))
         #expect(!state.config.agentEnabled)
         #expect(state.banner == .turnedOff)
-        #expect(effects == [.persist(.replaceAll(state.config))])
     }
 
     @Test func importAndResetReplaceEverythingButTheAgentSwitch() {
         var current = KineticConfig()
         current.agentEnabled = false
-        var state = makeState(config: current)
+        var state = makeState(config: current, devices: [mouse])
+        state.selectedMouseKey = mouse.key
         var file = KineticConfig()
         file.paused = true
         file.mice[mouse.key] = MouseProfile(pointer: PointerSettings(speed: 3))
         var expected = file
         expected.onboardingDone = true
         expected.agentEnabled = false
-        #expect(SettingsReducer.reduce(&state, .imported(file)) == [.persist(.replaceAll(expected))])
-        #expect(state.config == expected)
+        let shown = state.snapshot
+        let replacement = ConfigChange.replace(file, kind: .importSettings, expected: shown)
+        #expect(SettingsReducer.reduce(&state, .imported(file, expected: shown)) == [.commit(replacement)])
+        #expect(state.config == current && state.selectedMouseKey == mouse.key)
+        _ = SettingsReducer.reduce(&state, .committed(ConfigSnapshot(config: expected), change: replacement))
+        #expect(state.config == expected && state.selectedMouseKey == KineticConfig.allMiceKey)
         var fresh = KineticConfig()
         fresh.onboardingDone = true
         fresh.agentEnabled = false
-        #expect(SettingsReducer.reduce(&state, .resetToDefaults) == [.persist(.replaceAll(fresh))])
+        let imported = state.snapshot
+        let reset = ConfigChange.replace(KineticConfig(), kind: .reset, expected: imported)
+        #expect(SettingsReducer.reduce(&state, .resetToDefaults(expected: imported)) == [.commit(reset)])
+        _ = SettingsReducer.reduce(&state, .committed(ConfigSnapshot(config: fresh), change: reset))
         #expect(state.config == fresh)
+    }
+
+    @Test func dismissedReadFailureStaysDismissedUntilSettingsLoad() {
+        var config = KineticConfig()
+        config.paused = true
+        let revision = UUID()
+        let undo = RecoveryAction(slot: UUID(), revision: revision, kind: .edit)
+        let history = HistoryControls(revision: revision, undo: undo)
+        var state = SettingsState(config: config, status: AgentStatus(), history: history)
+
+        _ = SettingsReducer.reduce(&state, .configReadFailed("Read failed"))
+        #expect(state.alertMessage == "Read failed")
+        _ = SettingsReducer.reduce(&state, .alertDismissed)
+        _ = SettingsReducer.reduce(&state, .configReadFailed("Read failed"))
+        #expect(state.alertMessage == nil)
+        #expect(state.snapshot == ConfigSnapshot(config: config, history: history))
+
+        _ = SettingsReducer.reduce(&state, .failed("Save failed"))
+        _ = SettingsReducer.reduce(&state, .configReadFailed("Read failed"))
+        #expect(state.alertMessage == "Save failed")
+        _ = SettingsReducer.reduce(&state, .alertDismissed)
+        _ = SettingsReducer.reduce(&state, .configLoaded(config, history: history))
+        _ = SettingsReducer.reduce(&state, .configReadFailed("Read failed again"))
+        #expect(state.alertMessage == "Read failed again")
+    }
+
+    @Test func failedSettingsEdit() {
+        var saved = KineticConfig()
+        let key = mouse.key
+        saved.mice[key] = MouseProfile()
+        var state = makeState(config: saved)
+        state.selectedMouseKey = key
+        let revision = UUID()
+        let shown = RecoveryAction(slot: UUID(), revision: revision, kind: .edit)
+        let history = HistoryControls(revision: revision, undo: shown)
+        state.history = history
+        let snapshot = state.snapshot
+        let removal = ConfigEdit.removeMouseProfile(key)
+        let replacement = KineticConfig()
+        let attempts: [(SettingsIntent, SettingsEffect)] = [
+            (.edit(removal), .persist(removal)),
+            (.setAgentEnabled(false), .setRegistered(false)),
+            (.imported(replacement, expected: snapshot), .commit(.replace(replacement, kind: .importSettings, expected: snapshot))),
+            (.resetToDefaults(expected: snapshot), .commit(.replace(replacement, kind: .reset, expected: snapshot))),
+        ]
+        var registrationCalls = 0
+        for (intent, expected) in attempts {
+            #expect(SettingsReducer.reduce(&state, intent) == [expected])
+            // Both the save and reread failed, so the handler can only report an error.
+            let followUp = SettingsReducer.reduce(&state, .failed("Couldn’t save. Try again."))
+            registrationCalls += followUp.filter { $0 == .setRegistered(false) || $0 == .setRegistered(true) }.count
+            #expect(state.config == saved && state.selectedMouseKey == key)
+            #expect(state.history == history)
+        }
+        #expect(registrationCalls == 0)
+    }
+
+    @Test func historyRefresh() {
+        var config = KineticConfig()
+        config.mice[mouse.key] = MouseProfile()
+        var state = makeState(config: config)
+        state.selectedMouseKey = mouse.key
+        let first = UUID()
+        let old = RecoveryAction(slot: UUID(), revision: first, kind: .edit)
+        state.history = HistoryControls(revision: first, undo: old)
+        let revision = UUID()
+        let shown = RecoveryAction(slot: UUID(), revision: revision, kind: .edit)
+        let history = HistoryControls(revision: revision, undo: shown)
+        #expect(SettingsReducer.reduce(&state, .configLoaded(config, history: history)).isEmpty)
+        #expect(state.history == history && state.selectedMouseKey == mouse.key)
+        let effects = SettingsReducer.reduce(&state, .restore(shown))
+        #expect(effects == [.commit(.restore(shown))])
+        config.mice[mouse.key] = nil
+        _ = SettingsReducer.reduce(&state, .committed(ConfigSnapshot(config: config), change: .restore(shown)))
+        #expect(state.selectedMouseKey == KineticConfig.allMiceKey && state.history.undo == nil)
+    }
+
+    @Test func recoveredEditRespectsAutomaticStartConditions() {
+        for (enabled, quit, running, registration) in [
+            (false, false, false, AgentRegistration.notRegistered),
+            (true, true, false, .notRegistered),
+            (true, false, true, .notRegistered),
+            (true, false, false, .enabled),
+        ] {
+            var state = makeState()
+            state.configAvailable = false
+            if quit { _ = SettingsReducer.reduce(&state, .agentQuitByUser) }
+            _ = SettingsReducer.reduce(&state, .agentObserved(isRunning: running, registration: registration))
+            var config = KineticConfig()
+            config.agentEnabled = enabled
+            config.paused = true
+            let saved = ConfigSnapshot(config: config, history: HistoryControls(revision: UUID()))
+            #expect(SettingsReducer.reduce(&state, .committed(saved, change: .edit(.setPaused(true)))).isEmpty)
+            #expect(state.configAvailable)
+            #expect(state.snapshot == saved)
+        }
+    }
+
+    @Test(arguments: [true, false]) func registrationCommitDoesNotStartAgentAgain(enabled: Bool) {
+        var state = makeState()
+        state.configAvailable = false
+        state.config.agentEnabled = !enabled
+        #expect(SettingsReducer.reduce(&state, .setAgentEnabled(enabled)) == [.setRegistered(enabled)])
+        var saved = state.config
+        saved.agentEnabled = enabled
+        let change = ConfigChange.edit(.setAgentEnabled(enabled))
+        #expect(SettingsReducer.reduce(&state, .committed(ConfigSnapshot(config: saved), change: change)).isEmpty)
+        #expect(state.configAvailable)
+        #expect(state.config.agentEnabled == enabled)
+        #expect(SettingsReducer.reduce(&state, .configLoaded(saved)).isEmpty)
+
+        state.configAvailable = false
+        state.registration = enabled ? .notRegistered : .requiresApproval
+        let rollback = ConfigEdit.setAgentEnabled(!enabled)
+        #expect(SettingsReducer.reduce(&state, .registrationFailed("Nope")) == [.persist(rollback)])
+        saved.agentEnabled = !enabled
+        #expect(SettingsReducer.reduce(&state, .committed(ConfigSnapshot(config: saved), change: .edit(rollback))).isEmpty)
+        #expect(state.configAvailable)
+        #expect(state.config.agentEnabled == !enabled)
     }
 
     @Test func aFailedRegistrationTurnsTheSwitchBackOff() {
         var state = makeState()
         state.registration = .notRegistered
         let effects = SettingsReducer.reduce(&state, .registrationFailed("Nope"))
+        finishEdit(.setAgentEnabled(false), in: &state)
         #expect(!state.config.agentEnabled)
         #expect(state.alertMessage == "Nope")
         #expect(effects == [.persist(.setAgentEnabled(false))])
@@ -677,6 +861,7 @@ import Testing
         var state = makeState(config: config)
         state.registration = .enabled
         let effects = SettingsReducer.reduce(&state, .registrationFailed("Nope"))
+        finishEdit(.setAgentEnabled(true), in: &state)
         #expect(state.config.agentEnabled)
         #expect(state.alertMessage == "Nope")
         #expect(effects == [.persist(.setAgentEnabled(true))])
@@ -718,6 +903,7 @@ import Testing
         var state = makeState(config: config)
         state.registration = .requiresApproval
         let effects = SettingsReducer.reduce(&state, .registrationFailed("Nope"))
+        finishEdit(.setAgentEnabled(true), in: &state)
         #expect(state.config.agentEnabled)
         #expect(state.alertMessage == "Nope")
         #expect(effects == [.persist(.setAgentEnabled(true))])
@@ -830,6 +1016,7 @@ extension SettingsReducerTests {
 
         let edit = ConfigEdit.setPointerSpeed(mouse: mouse.key, 4)
         #expect(SettingsReducer.reduce(&state, .edit(edit)) == [.persist(edit)])
+        commit(&state, edit)
         #expect(state.config.mice[mouse.key]?.pointer.speed == 4)
         #expect(state.liveProfile == .unavailable)
         #expect(state.actionGuidance == live.actionFailure?.guidance)
@@ -881,12 +1068,12 @@ extension SettingsReducerTests {
         confirm(noPermission)
         #expect(state.banner == .needsPermissions && state.actionGuidance == nil)
         confirm(live)
-        _ = SettingsReducer.reduce(&state, .edit(.setPaused(true)))
+        commit(&state, .setPaused(true))
         var paused = live
         paused.profile = .paused
         confirm(paused)
         #expect(state.liveProfile == .paused && state.actionGuidance == nil)
-        _ = SettingsReducer.reduce(&state, .edit(.setPaused(false)))
+        commit(&state, .setPaused(false))
 
         confirm(live)
         #expect(state.actionGuidance == live.actionFailure?.guidance)

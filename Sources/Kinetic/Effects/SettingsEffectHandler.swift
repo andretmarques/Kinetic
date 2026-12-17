@@ -36,12 +36,15 @@ final class SettingsEffectHandler {
         case .startObserving:
             startObserving()
         case .ensureAgentRunning:
+            guard store.state.allowsAutomaticAgentStart else { return }
             agent.ensureRunning()
             reportAgentState()
         case let .persist(edit):
-            persist(edit)
+            persist(.edit(edit))
+        case let .commit(change):
+            persist(change)
         case let .setRegistered(isRegistered):
-            setRegistered(isRegistered)
+            if persist(.edit(.setAgentEnabled(isRegistered))) { setRegistered(isRegistered) }
         case .restartAgent:
             agent.restart()
         case let .repairAgent(mayRelaunch, mayRegister):
@@ -90,10 +93,16 @@ final class SettingsEffectHandler {
     }
 
     private func startObserving() {
-        observe(.configChanged) { [weak self] store, _ in
-            guard let self else { return }
-            store.send(.configLoaded(repository.loadConfig()))
+        observe(.configChanged) { [weak self] _, _ in
+            _ = self?.refreshConfig()
         }
+        observers.append(NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                _ = self?.refreshConfig()
+            }
+        })
         observe(.statusChanged) { [weak self] _, _ in
             self?.receiveStatus()
         }
@@ -121,11 +130,13 @@ final class SettingsEffectHandler {
             }
         })
 
+        refreshConfig()
         reportAgentState()
         pollTask = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(2))
                 self?.reportAgentState()
+                if self?.store.state.configAvailable == false { self?.refreshConfig() }
             }
         }
     }
@@ -191,18 +202,22 @@ final class SettingsEffectHandler {
             profileProof = (pending.id, replyingWriter)
             if pending.purpose == .refresh {
                 profileTimeout?.cancel()
-                store.send(.configLoaded(repository.loadConfig()))
-                store.send(.confirmProfile(pending.id, status, now: now))
+                if refreshConfig() {
+                    store.send(.confirmProfile(pending.id, status, now: now))
+                } else {
+                    retireProfile(pending)
+                    profileProof = nil
+                }
                 return
             }
             let request: ProfileOpen?
             if case let .menu(click) = pending.purpose { request = click } else { request = nil }
             if !store.state.isOnboardingPresented,
                request.map({ $0.clickedAt > store.state.profileClickCutoff }) ?? true,
-               let (config, confirmed) = try? repository.takeProfile(request, for: Bundle.main.bundleURL,
+               let (snapshot, confirmed) = try? repository.takeProfile(request, for: Bundle.main.bundleURL,
                                                                      nonce: pending.id, deadline: pending.deadline, now: uptime) {
                 profileTimeout?.cancel()
-                store.send(.configLoaded(config))
+                store.send(.configLoaded(snapshot.config, history: snapshot.history))
                 store.send(.confirmProfile(pending.id, confirmed, now: now))
                 return
             }
@@ -211,7 +226,7 @@ final class SettingsEffectHandler {
             writer = repository.hasLiveProfileWriter(status) ? status.writer : nil
         }
         if writer == nil || writer != profileProof?.writer { profileProof = nil }
-        store.send(.configLoaded(repository.loadConfig()))
+        if !refreshConfig() { profileProof = nil }
         store.send(.statusLoaded(status, live: profileProof != nil && status.requestID == profileProof?.nonce))
     }
 
@@ -223,13 +238,36 @@ final class SettingsEffectHandler {
         }
     }
 
-    private func persist(_ edit: ConfigEdit) {
+    @discardableResult
+    private func refreshConfig() -> Bool {
         do {
-            let config = try repository.update(edit)
-            AgentChannel.post(.configChanged)
-            store.send(.configLoaded(config))
+            let snapshot = try repository.loadSnapshot()
+            store.send(.configLoaded(snapshot.config, history: snapshot.history))
+            return true
         } catch {
-            store.send(.failed("Kinetic couldn't save your settings: \(error.localizedDescription)"))
+            store.send(.configReadFailed("Kinetic couldn't read your settings: \(error.localizedDescription)"))
+            return false
+        }
+    }
+
+    @discardableResult
+    private func persist(_ change: ConfigChange) -> Bool {
+        do {
+            let (snapshot, changed) = try repository.commit(change)
+            store.send(.committed(snapshot, change: change))
+            if changed { AgentChannel.post(.configChanged) }
+            return true
+        } catch {
+            if let snapshot = try? repository.loadSnapshot() {
+                store.send(.configLoaded(snapshot.config, history: snapshot.history))
+            } else {
+                store.send(.configReadFailed(nil))
+            }
+            let message = error as? RecoveryError == .stale
+                ? "Settings changed. Review them and try again."
+                : "Kinetic couldn't save your settings: \(error.localizedDescription)"
+            store.send(.failed(message))
+            return false
         }
     }
 
@@ -243,7 +281,15 @@ final class SettingsEffectHandler {
         }
     }
 
+    private func canRepairAgent() -> Bool {
+        store.state.allowsAutomaticAgentStart && refreshConfig() && store.state.allowsAutomaticAgentStart
+    }
+
     private func repairAgent(mayRelaunch: Bool, mayRegister: Bool) {
+        guard canRepairAgent() else {
+            store.send(.repairFinished(didRegister: false))
+            return
+        }
         if mayRelaunch && agent.relaunchAppIfAllowed(onFailure: { [store] in store.send(.repairFinished(didRegister: false)) }) {
             return
         }
@@ -252,9 +298,9 @@ final class SettingsEffectHandler {
             return
         }
         Task {
-            await agent.registerAgain()
-            store.send(.repairFinished(didRegister: true))
-            reportAgentState()
+            let didRegister = await agent.registerAgain(ifAllowed: canRepairAgent)
+            store.send(.repairFinished(didRegister: didRegister))
+            if didRegister { reportAgentState() }
         }
     }
 
@@ -404,9 +450,14 @@ final class SettingsEffectHandler {
     private func importSettings() {
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.json]
+        guard store.state.configAvailable else {
+            refreshConfig()
+            return
+        }
+        let expected = store.state.snapshot
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do {
-            store.send(.imported(try ConfigRepository.importConfig(from: Data(contentsOf: url))))
+            store.send(.imported(try ConfigRepository.importConfig(from: Data(contentsOf: url)), expected: expected))
         } catch let error as ConfigImportError {
             store.send(.failed(error.localizedDescription))
         } catch {

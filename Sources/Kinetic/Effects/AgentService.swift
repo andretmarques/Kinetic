@@ -55,10 +55,13 @@ final class AgentService {
         kickstart(restarting: true)
     }
 
-    func registerAgain() async {
+    func registerAgain(ifAllowed: @MainActor () -> Bool) async -> Bool {
+        guard ifAllowed() else { return false }
         try? await service.unregister()
         try? await Task.sleep(for: .seconds(1))
+        guard ifAllowed() else { return false }
         try? service.register()
+        return true
     }
 
     func openLoginItems() {
