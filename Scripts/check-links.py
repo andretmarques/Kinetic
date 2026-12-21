@@ -3,7 +3,9 @@
 #
 # Fails when a relative link in a tracked Markdown file names a path git does not track.
 # Paths are compared as strings with exact case, because macOS file systems ignore case.
+# Release notes are checked too, so moving a file that a shipped note links to means editing that note.
 # shortcut: links inside code spans and fences are checked too; skip them if an example link ever needs to.
+# shortcut: srcset is not checked, and a relative name with a colon (Notes:v2.md) counts as a URL; write ./Notes:v2.md to have it checked.
 import posixpath
 import re
 import subprocess
@@ -11,7 +13,8 @@ import sys
 from pathlib import Path
 from urllib.parse import unquote
 
-LINK = re.compile(r"""\]\(\s*([^)\s]+)|(?i:src|href)\s*=\s*["']([^"']*)""")
+TARGET = r'(?:<([^<>\n]*)>|((?:[^\s()<]|\([^\s()]*\))(?:[^\s()]|\([^\s()]*\))*))'
+LINK = re.compile(rf"""\]\(\s*{TARGET}|^ {{0,3}}\[[^\]\n]+\]:\s*{TARGET}|(?<![\w-])(?i:src|href)\s*=\s*["']([^"']*)""", re.M)
 EXTERNAL = re.compile(r'^([a-z][a-z0-9+.-]*:|//)', re.I)
 
 
@@ -20,11 +23,12 @@ def broken_links(docs, tracked):
     broken = []
     for doc, text in docs.items():
         for match in LINK.finditer(text):
-            link = match.group(1) or match.group(2)
+            link = next((group for group in match.groups() if group), '').strip()
             target = unquote(re.split(r'[#?]', link)[0])
             if EXTERNAL.match(link):
                 continue
-            if posixpath.normpath(posixpath.join(posixpath.dirname(doc), target)) not in known:
+            path = posixpath.normpath(posixpath.join(posixpath.dirname(doc), target))
+            if path not in known or (target.endswith('/') and path in tracked):
                 broken.append(f'{doc}: {link}')
     return broken
 
@@ -39,11 +43,21 @@ assert broken_links({'README.md': '[r](readme.md)'}, ['README.md']) == ['README.
 assert broken_links({'README.md': '<a href = "a"> <img SRC="b">'}, sample) == ['README.md: a', 'README.md: b']
 assert broken_links({'README.md': '[w](HTTPS://x.y) [m](Mailto:a@b.c)'}, sample) == []
 assert broken_links({'README.md': '[a]( nope.md)'}, sample) == ['README.md: nope.md']
+assert broken_links({'README.md': '[a](<Docs/My File.md>) [b](<LICENSE>) [c](Foo_(1).md) `imageSrc = "x"` <i data-src="x"> <a href=" https://x.y">'}, sample + ['Foo_(1).md']) == []
+assert broken_links({'README.md': '[r]: Missing.md\n[s]: <Gone.md> "t"\n[t]: LICENSE\n[a](<No File.md>) [b](No_(1).md)'}, sample) == ['README.md: Missing.md', 'README.md: Gone.md', 'README.md: No File.md', 'README.md: No_(1).md']
+assert broken_links({'README.md': '[a](LICENSE/) [d](Docs/)'}, sample) == ['README.md: LICENSE/']
+assert broken_links({'README.md': '[d](.)'}, []) == ['README.md: .']
 
 if __name__ == '__main__':
     root = Path(__file__).resolve().parent.parent
     tracked = subprocess.run(['git', 'ls-files', '-z'], cwd=root, check=True, capture_output=True, text=True).stdout.split('\0')[:-1]
-    docs = {path: (root / path).read_text(encoding='utf-8') for path in tracked if path.endswith('.md')}
+    docs = {}
+    for path in tracked:
+        if path.endswith('.md'):
+            try:
+                docs[path] = (root / path).read_text(encoding='utf-8')
+            except (OSError, UnicodeDecodeError) as error:
+                sys.exit(f'{path}: cannot read: {error}')
     broken = broken_links(docs, tracked)
     print('\n'.join(broken) or f'{len(docs)} Markdown files: every relative link resolves')
     sys.exit(1 if broken else 0)
