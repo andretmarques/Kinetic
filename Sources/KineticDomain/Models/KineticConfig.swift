@@ -30,23 +30,33 @@ public enum AccelerationMode: String, Codable, CaseIterable, Sendable {
 
 public struct PointerSettings: Codable, Equatable, Sendable {
     public var speed: Double
-    public var acceleration: AccelerationMode
+    public var acceleration: AccelerationMode {
+        didSet { if acceleration != .off { enabledMode = acceleration } }
+    }
     public var curve: Double
+    /// The mode the menu bar's acceleration switch turns back on. Never `.off`.
+    public private(set) var enabledMode: AccelerationMode
 
-    public init(speed: Double = 10, acceleration: AccelerationMode = .system, curve: Double = 0.6875) {
+    public init(speed: Double = 10, acceleration: AccelerationMode = .system, curve: Double = PointerMath.macOSDefaultScaling) {
         self.speed = speed
         self.acceleration = acceleration
         self.curve = curve
+        // Files from before enabledMode don't say the mode before Off, and the curve only moves in Custom.
+        enabledMode = acceleration != .off ? acceleration : curve == PointerMath.macOSDefaultScaling ? .system : .custom
     }
 
-    enum CodingKeys: String, CodingKey { case speed, acceleration, curve }
+    enum CodingKeys: String, CodingKey { case speed, acceleration, curve, enabledMode }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let d = PointerSettings()
-        speed = max(1, min(20, c.decode(.speed, or: d.speed)))
-        acceleration = c.decode(.acceleration, or: d.acceleration)
-        curve = max(0, min(3, c.decode(.curve, or: d.curve)))
+        self.init(
+            speed: max(1, min(20, c.decode(.speed, or: d.speed))),
+            acceleration: c.decode(.acceleration, or: d.acceleration),
+            curve: max(0, min(3, c.decode(.curve, or: d.curve)))
+        )
+        let saved: AccelerationMode = c.decode(.enabledMode, or: .off)
+        if acceleration == .off, saved != .off { enabledMode = saved }
     }
 }
 

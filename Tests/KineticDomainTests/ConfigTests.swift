@@ -7,6 +7,30 @@ import Testing
         try JSONDecoder().decode(KineticConfig.self, from: Data(json.utf8))
     }
 
+    @Test func rememberedModeSurvivesSaving() throws {
+        var config = KineticConfig()
+        config.mice["*"]?.pointer.acceleration = .custom
+        config.mice["*"]?.pointer.acceleration = .off
+        let data = try JSONEncoder().encode(config)
+        #expect(String(decoding: data, as: UTF8.self).contains(#""enabledMode":"custom""#))
+        let loaded = try JSONDecoder().decode(KineticConfig.self, from: data)
+        #expect(loaded == config)
+        #expect(loaded.mice["*"]?.pointer.enabledMode == .custom)
+    }
+
+    @Test func olderPointerSettingsRememberAGuessedMode() throws {
+        func remembered(_ pointer: String) throws -> AccelerationMode? {
+            try decode(#"{"mice":{"*":{"pointer":"# + pointer + "}}}").mice["*"]?.pointer.enabledMode
+        }
+        #expect(try remembered(#"{"acceleration":"custom"}"#) == .custom)
+        #expect(try remembered(#"{"acceleration":"off"}"#) == .system)
+        #expect(try remembered(#"{"acceleration":"off","curve":1.0}"#) == .custom)
+        #expect(try remembered(#"{"acceleration":"off","curve":1.0,"enabledMode":"off"}"#) == .custom)
+        #expect(try remembered(#"{"acceleration":"off","enabledMode":"bogus"}"#) == .system)
+        #expect(try remembered(#"{"acceleration":"off","curve":1.0,"enabledMode":"system"}"#) == .system)
+        #expect(try remembered(#"{"acceleration":"custom","enabledMode":"system"}"#) == .custom)
+    }
+
     @Test func unknownActionLosesOnlyThatMapping() throws {
         let config = try decode(#"{"mice":{"*":{"buttons":{"3":{"desktopNext":{}},"4":{"bogus":{}}}}}}"#)
         #expect(config.mice["*"]?.buttons == ["3": .desktopNext])
@@ -84,6 +108,14 @@ import Testing
         var result = config
         edit.apply(to: &result)
         return result
+    }
+
+    @Test func accelerationEditsKeepTheEnabledMode() {
+        var config = applying(.setAcceleration(mouse: mouse, .custom))
+        config = applying(.setAcceleration(mouse: mouse, .off), to: config)
+        #expect(config.mice[mouse]?.pointer.enabledMode == .custom)
+        config = applying(.resetPointer(mouse: mouse), to: config)
+        #expect(config.mice[mouse]?.pointer.enabledMode == .system)
     }
 
     @Test func firstEditOfAMouseStartsFromAllMice() {
