@@ -554,6 +554,8 @@ import Testing
         monitor.start()
         monitor.checkNow()
         let current = try #require(monitor.request)
+        // Give the new check time to send a request, which it must not do while the cancelled one drains.
+        try await Task.sleep(for: .milliseconds(50))
         #expect(await recorder.requests.count == 1)
         await first.finish(fail: false)
         await cancelled.value
