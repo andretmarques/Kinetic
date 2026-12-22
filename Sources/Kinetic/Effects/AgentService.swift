@@ -51,7 +51,8 @@ final class AgentService {
         }
     }
 
-    func restart() {
+    @discardableResult
+    func restart() -> Task<Void, Never> {
         kickstart(restarting: true)
     }
 
@@ -84,19 +85,27 @@ final class AgentService {
         defaults.set(count + 1, forKey: RelaunchKey.count)
         defaults.set(now, forKey: RelaunchKey.lastAttempt)
 
+        relaunchApp(onFailure: onFailure)
+        return true
+    }
+
+    /// Opens a new instance of this app, then quits this one.
+    func relaunchApp(onFailure: @escaping @MainActor @Sendable () -> Void) {
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.createsNewApplicationInstance = true
         NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: configuration) { _, error in
             let didOpen = error == nil
-            DispatchQueue.main.async {
-                if didOpen {
-                    NSApp.terminate(nil)
-                } else {
-                    onFailure()
+            // Not the main queue: a quit that waits on a Task there would block the queue the Task needs.
+            RunLoop.main.perform {
+                MainActor.assumeIsolated {
+                    if didOpen {
+                        NSApp.terminate(nil)
+                    } else {
+                        onFailure()
+                    }
                 }
             }
         }
-        return true
     }
 
     private func installedVersionStamp() -> TimeInterval {
@@ -106,9 +115,10 @@ final class AgentService {
         return (attributes?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
     }
 
-    private func kickstart(restarting: Bool) {
+    @discardableResult
+    private func kickstart(restarting: Bool) -> Task<Void, Never> {
         let arguments = ["kickstart"] + (restarting ? ["-k"] : []) + [launchdTarget]
-        Task.detached {
+        return Task.detached {
             _ = Self.runLaunchctl(arguments)
         }
     }
