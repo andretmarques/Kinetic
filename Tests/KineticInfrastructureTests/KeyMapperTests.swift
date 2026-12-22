@@ -612,4 +612,18 @@ import Testing
         #expect(original.rows == [aToB])
         #expect(replacement.attempts.count == 4)
     }
+
+    @Test func pendingNilIsNotEmpty() throws {
+        let service = Service(11, [])
+        let fixture = try Fixture([service])
+        let mapper = fixture.mapper()
+        service.storage.withLock { $0.nextWrite = .ignore }
+        apply(mapper, config())
+        mapper.drain()
+        #expect(service.attempts.count == 1)
+        service.storage.withLock { $0.reads = [.nilValue, .nilValue] }
+        apply(mapper, config())
+        mapper.drain()
+        #expect(service.attempts.count == 1, "a nil read after an unverified write is not proof that the keyboard is empty")
+    }
 }

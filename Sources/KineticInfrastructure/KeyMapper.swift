@@ -78,8 +78,8 @@ public final class KeyMapper: Sendable {
             let key = "\(identity.id)/\(identity.model)"
             let wanted = desired[identity.model] ?? []
             let previous = state.claims[key]
-            // A keyboard nothing has mapped yet has no value at all. With entries of ours on it, no value is a failed read.
-            let mayBeUnmapped = previous?.owned.isEmpty ?? true
+            // Assumption, not yet proven natively: macOS gives no value until a keyboard's first mapping. With entries of ours owned or pending, no value is a failed read.
+            let mayBeUnmapped = (previous?.owned.isEmpty ?? true) && (previous?.pending.isEmpty ?? true)
             guard previous != nil || !wanted.isEmpty,
                   let rows = Self.snapshot(service, mayBeUnmapped: mayBeUnmapped), service.identity() == identity else { continue }
             let owned = rows.filter { previous?.owned.contains($0) == true }
