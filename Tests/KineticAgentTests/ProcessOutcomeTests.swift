@@ -48,6 +48,7 @@ struct ProcessOutcomeTests {
             }
         )
 
+        var completions = 0
         for (target, action, expected) in [
             (runner, KineticAction.runShortcut(name: "Exit zero"), ActionOutcome.sent),
             (runner, .runShortcut(name: "Exit seven"), .failed(.shortcutFailed)),
@@ -63,6 +64,7 @@ struct ProcessOutcomeTests {
             await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
                 target.run(action, at: nil) {
                     callbacks.append($0)
+                    completions += 1
                     if callbacks.count == 1 { continuation.resume() }
                 }
                 #expect(callbacks.isEmpty)
@@ -91,6 +93,7 @@ struct ProcessOutcomeTests {
         #expect(beeps == 1)
         try await Task.sleep(for: .milliseconds(600))
         #expect(results == [.failed(.shortcutTimedOut), .sent] && beeps == 1)
+        #expect(completions == 8)
 
         var settingsOpened = 0
         var settingsBeeps = 0
