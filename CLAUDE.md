@@ -18,6 +18,8 @@ A macOS 26 app that makes a PC mouse and keyboard feel native on the Mac ([READM
 | `ReleaseNotes/` | One file per release, named after its version (the tag without a leading `v`) | [ReleaseNotes](ReleaseNotes) |
 | CI | Verifies pull requests into `dev` and pushes to `dev` | [.github/workflows/build.yml](.github/workflows/build.yml) |
 
+[The Settings window](Sources/Kinetic/App/KineticApp.swift) owns the [update monitor](Sources/KineticInfrastructure/UpdateMonitor.swift). The monitor uses the [GitHub release lookup](Sources/KineticInfrastructure/UpdateCheck.swift) for automatic and manual checks.
+
 The agent’s [keyboard mapper](Sources/KineticInfrastructure/KeyMapper.swift) handles all of Kinetic’s per-service HID key map writes on one queue. The `keyboard-claims.json` file beside the config tracks ownership by service for the current macOS boot. Before changing a service’s map, the mapper clears its confirmed claims on disk and marks proposed mappings as pending. If it skips the write or the service rejects it, the mapper saves only prior claims that still match. After an accepted write, it confirms additions only when the same service returns the exact target map. If verification or the final save fails, cleanup leaves uncertain rows alone because another tool may have recreated them.
 
 ## Commands

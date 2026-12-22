@@ -255,6 +255,448 @@ import Testing
         }
     }
 
+    @MainActor
+    @Test func checkRelease() async throws {
+        for automatic in [false, true] {
+            let wrongURL = release("beta-20").merging(["html_url": "https://example.com"]) { _, new in new }
+            let zeroSize = release("beta-21").merging(["assets": [asset(size: 0)]]) { _, new in new }
+            let eligible = try JSONSerialization.data(withJSONObject: [
+                release("alpha-99"), release("beta-2"), release("beta-10"),
+            ])
+            let rejected = try JSONSerialization.data(withJSONObject: [release("alpha-99"), wrongURL, zeroSize])
+            for body in [eligible, rejected, Data("[]".utf8)] {
+                let recorder = RequestRecorder()
+                let client = UpdateCheck { request in
+                    let index = await recorder.record(request)
+                    return (index == 0 ? body : Data("[]".utf8), Self.response(for: request))
+                }
+                let context = MonitorContext()
+                defer { context.clean() }
+                let monitor = context.makeMonitor(checker: client)
+                defer { monitor.stop() }
+                #expect(monitor.hasKnownInstalledVersion)
+                try await context.run(monitor, automatic: automatic)
+                if body == eligible {
+                    #expect(monitor.release?.url.absoluteString == "https://github.com/andretmarques/Kinetic/releases/tag/beta-10")
+                } else {
+                    guard case .current = monitor.result else {
+                        Issue.record("Expected a complete current result")
+                        continue
+                    }
+                    #expect(monitor.release == nil)
+                }
+                #expect(!monitor.isChecking)
+                let requests = await recorder.requests
+                #expect(Self.pages(in: requests) == [1])
+                for request in requests {
+                    #expect(request.url?.absoluteString == "https://api.github.com/repos/andretmarques/Kinetic/releases?per_page=100&page=1")
+                    #expect(request.httpMethod == "GET")
+                    #expect(request.httpBody == nil)
+                    #expect(request.httpBodyStream == nil)
+                    #expect(request.allHTTPHeaderFields == [
+                        "Accept": "application/vnd.github+json", "User-Agent": "Kinetic",
+                    ])
+                    #expect(!request.httpShouldHandleCookies)
+                }
+                if body == eligible {
+                    if automatic { context.clock.wake(at: 86_400) }
+                    try await context.run(monitor, automatic: automatic)
+                    if case .current = monitor.result {} else { Issue.record("Expected a complete current result") }
+                    #expect(monitor.release == nil)
+                    #expect(Self.pages(in: await recorder.requests) == [1, 1])
+                }
+            }
+        }
+
+        for version in ["Unknown", "", "  \n"] {
+            let recorder = RequestRecorder()
+            let context = MonitorContext()
+            defer { context.clean() }
+            let monitor = context.makeMonitor(installed: version, checker: UpdateCheck { request in
+                _ = await recorder.record(request)
+                throw URLError(.badServerResponse)
+            })
+            monitor.start()
+            monitor.checkNow()
+            await monitor.schedule?.value
+            await monitor.request?.value
+            #expect(monitor.installed == "Unknown")
+            #expect(!monitor.hasKnownInstalledVersion)
+            #expect(await recorder.requests.isEmpty)
+            monitor.stop()
+        }
+    }
+
+    @MainActor
+    @Test func dailyChecks() async {
+        let context = MonitorContext()
+        defer { context.clean() }
+        let recorder = RequestRecorder()
+        let monitor = context.makeMonitor(checker: UpdateCheck { request in
+            _ = await recorder.record(request)
+            return (Data("[]".utf8), Self.response(for: request))
+        })
+        defer { monitor.stop() }
+        monitor.start()
+        _ = await context.clock.nextSleep()
+        var counts = [await recorder.requests.count]
+        for time: TimeInterval in [86_399, 86_400, 345_600] {
+            context.clock.wake(at: time)
+            _ = await context.clock.nextSleep()
+            counts.append(await recorder.requests.count)
+        }
+        #expect(counts == [1, 1, 2, 3])
+        let schedule = monitor.schedule
+        monitor.stop()
+        await schedule?.value
+        context.clock.wake(at: 432_000)
+        #expect(!monitor.isChecking)
+        #expect(await recorder.requests.count == 3)
+    }
+
+    @MainActor
+    @Test func wallClockRollbackAfterManualCheck() async throws {
+        let context = MonitorContext()
+        defer { context.clean() }
+        let recorder = RequestRecorder()
+        let monitor = context.makeMonitor(checker: UpdateCheck { request in
+            _ = await recorder.record(request)
+            return (Data("[]".utf8), Self.response(for: request))
+        })
+        defer { monitor.stop() }
+        monitor.start()
+        let initialDelay = await context.clock.nextSleep()
+        #expect(initialDelay == .seconds(86_400))
+        var counts = [await recorder.requests.count]
+
+        context.clock.elapsed = 86_399
+        context.clock.now = Date(timeIntervalSinceReferenceDate: 86_399)
+        try await context.run(monitor, automatic: false)
+        counts.append(await recorder.requests.count)
+
+        for elapsed: TimeInterval in [86_400, 172_798, 172_799] {
+            context.clock.wake(at: elapsed, wallTime: elapsed - 2)
+            _ = await context.clock.nextSleep()
+            counts.append(await recorder.requests.count)
+        }
+        #expect(counts == [1, 2, 2, 2, 3])
+    }
+
+    @MainActor
+    @Test func relaunchThrottle() async throws {
+        for manual in [false, true] {
+            let context = MonitorContext()
+            defer { context.clean() }
+            let recorder = RequestRecorder()
+            let client = UpdateCheck { request in
+                _ = await recorder.record(request)
+                throw URLError(.notConnectedToInternet)
+            }
+            let first = context.makeMonitor(checker: client)
+            first.start()
+            _ = await context.clock.nextSleep()
+            await context.stop(first)
+
+            context.clock.wake(at: 86_399)
+            let relaunched = context.makeMonitor(checker: client)
+            defer { relaunched.stop() }
+            relaunched.start()
+            let delay = await context.clock.nextSleep()
+            #expect(delay == .seconds(1))
+            #expect(await recorder.requests.count == 1)
+            if case .idle = relaunched.result {} else { Issue.record("Throttled relaunch should be idle") }
+
+            if manual {
+                try await context.run(relaunched, automatic: false)
+                #expect(await recorder.requests.count == 2)
+                context.clock.wake(at: 86_400)
+                let postponed = await context.clock.nextSleep()
+                #expect(postponed == .seconds(86_399))
+                #expect(await recorder.requests.count == 2)
+                context.clock.wake(at: 172_799)
+            } else {
+                context.clock.wake(at: 86_400)
+            }
+            _ = await context.clock.nextSleep()
+            #expect(await recorder.requests.count == (manual ? 3 : 2))
+            await context.stop(relaunched)
+
+            let replacement = context.makeMonitor(installed: "beta-2", checker: client)
+            defer { replacement.stop() }
+            try await context.run(replacement, automatic: true)
+            #expect(await recorder.requests.count == (manual ? 4 : 3))
+        }
+
+        for stamp: Any? in [nil, "invalid", Date(timeIntervalSinceReferenceDate: 1),
+                            Date(timeIntervalSinceReferenceDate: .infinity),
+                            Date(timeIntervalSinceReferenceDate: .nan)] {
+            let context = MonitorContext()
+            defer { context.clean() }
+            context.defaults.set(stamp, forKey: "Kinetic.updateAttempt.beta-1")
+            let recorder = RequestRecorder()
+            let monitor = context.makeMonitor(checker: UpdateCheck { request in
+                _ = await recorder.record(request)
+                return (Data("[]".utf8), Self.response(for: request))
+            })
+            defer { monitor.stop() }
+            try await context.run(monitor, automatic: true)
+            #expect(await recorder.requests.count == 1)
+        }
+    }
+
+    @MainActor
+    @Test func stopAndReplace() async throws {
+        let winner = try JSONSerialization.data(withJSONObject: [release("beta-2")])
+        for fail in [false, true] {
+            let context = MonitorContext()
+            defer { context.clean() }
+            let held = HeldLoader()
+            let old = context.makeMonitor(checker: UpdateCheck { request in
+                try await held.hold()
+                return (winner, Self.response(for: request))
+            })
+            old.start()
+            old.checkNow()
+            let cancelled = try #require(old.request)
+            await held.waitForRequest()
+            old.stop()
+            old.checkNow()
+            #expect(!old.isChecking)
+            #expect(cancelled.isCancelled)
+
+            let replacement = context.makeMonitor(installed: "beta-2", checker: UpdateCheck { request in
+                (winner, Self.response(for: request))
+            })
+            defer { replacement.stop() }
+            try await context.run(replacement, automatic: true)
+            await held.finish(fail: fail)
+            await cancelled.value
+            #expect(old.release == nil)
+            if case .idle = old.result {} else { Issue.record("Cancelled result escaped") }
+            #expect(replacement.release == nil)
+            if case .current = replacement.result {} else { Issue.record("Expected the replacement to be current") }
+        }
+
+        let context = MonitorContext()
+        defer { context.clean() }
+        let first = HeldLoader()
+        let second = HeldLoader()
+        let recorder = RequestRecorder()
+        let monitor = context.makeMonitor(checker: UpdateCheck { request in
+            let index = await recorder.record(request)
+            try await (index == 0 ? first : second).hold()
+            return (winner, Self.response(for: request))
+        })
+        defer { monitor.stop() }
+        monitor.start()
+        monitor.checkNow()
+        let cancelled = try #require(monitor.request)
+        await first.waitForRequest()
+        monitor.stop()
+        #expect(monitor.predecessor == cancelled)
+
+        for _ in 0..<2 {
+            monitor.start()
+            monitor.checkNow()
+            #expect(monitor.isChecking)
+            monitor.stop()
+        }
+        monitor.start()
+        monitor.checkNow()
+        let current = try #require(monitor.request)
+        // Give the new check time to send a request, which it must not do while the cancelled one drains.
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(await recorder.requests.count == 1)
+        await first.finish(fail: false)
+        await cancelled.value
+        await second.waitForRequest()
+        #expect(monitor.isChecking)
+        #expect(monitor.release == nil)
+        await second.finish(fail: false)
+        await current.value
+        #expect(!monitor.isChecking)
+        #expect(monitor.release?.tag == "beta-2")
+        #expect(Self.pages(in: await recorder.requests) == [1, 1])
+    }
+
+    @MainActor
+    @Test func oneFlight() async throws {
+        let context = MonitorContext()
+        defer { context.clean() }
+        let automatic = HeldLoader()
+        let manual = HeldLoader()
+        let recorder = RequestRecorder()
+        let next = #"<https://example.com/next>; rel="next""#
+        let monitor = context.makeMonitor(checker: UpdateCheck { request in
+            let index = await recorder.record(request)
+            if index == 0 { try await automatic.hold() }
+            if index == 2 { try await manual.hold() }
+            return (Data("[]".utf8), Self.response(for: request, link: index == 0 ? next : nil))
+        })
+        defer { monitor.stop() }
+        monitor.start()
+        await automatic.waitForRequest()
+        let initial = try #require(monitor.request)
+        let schedule = monitor.schedule
+        monitor.start()
+        monitor.checkNow()
+        monitor.checkNow()
+        #expect(monitor.request == initial)
+        #expect(monitor.schedule == schedule)
+        #expect(await automatic.requests == 1)
+        #expect(await recorder.requests.count == 1)
+
+        await automatic.finish(fail: false)
+        _ = await context.clock.nextSleep()
+        #expect(Self.pages(in: await recorder.requests) == [1, 2])
+
+        context.clock.wake(at: 86_399)
+        let delay = await context.clock.nextSleep()
+        #expect(delay == .seconds(1))
+        monitor.checkNow()
+        let retry = try #require(monitor.request)
+        await manual.waitForRequest()
+        context.clock.wake(at: 86_400)
+        monitor.start()
+        monitor.checkNow()
+        #expect(monitor.request == retry)
+        #expect(await manual.requests == 1)
+        #expect(Self.pages(in: await recorder.requests) == [1, 2, 1])
+
+        await manual.finish(fail: false)
+        let postponed = await context.clock.nextSleep()
+        #expect(postponed == .seconds(86_399))
+        #expect(!monitor.isChecking)
+        #expect(Self.pages(in: await recorder.requests) == [1, 2, 1])
+    }
+
+    @MainActor
+    @Test func quietRetry() async throws {
+        let winner = try JSONSerialization.data(withJSONObject: [release("beta-2")])
+        let partial = try JSONSerialization.data(withJSONObject: [release("beta-3")])
+        let next = #"<https://example.com/next>; rel="next""#
+        for malformed in [false, true] {
+            let context = MonitorContext()
+            defer { context.clean() }
+            let recorder = RequestRecorder()
+            let monitor = context.makeMonitor(checker: UpdateCheck { request in
+                switch await recorder.record(request) {
+                case 0: throw URLError(.notConnectedToInternet)
+                case 1: throw URLError(.timedOut)
+                case 2: return (winner, Self.response(for: request))
+                case 3: return (partial, Self.response(for: request, link: next))
+                case 4 where malformed: return (Data("not JSON".utf8), Self.response(for: request))
+                case 4: return (Data(), Self.response(for: request, status: 500))
+                default: return (Data("[]".utf8), Self.response(for: request))
+                }
+            })
+            defer { monitor.stop() }
+            try await context.run(monitor, automatic: true)
+            if case .idle = monitor.result {} else { Issue.record("Automatic failure must stay quiet") }
+            #expect(!monitor.isChecking)
+
+            try await context.run(monitor, automatic: false)
+            if case .failed = monitor.result {} else { Issue.record("Manual failure must be visible") }
+            #expect(!monitor.isChecking)
+
+            try await context.run(monitor, automatic: false)
+            #expect(monitor.release?.tag == "beta-2")
+            #expect(!monitor.isChecking)
+
+            context.clock.wake(at: 86_400)
+            _ = await context.clock.nextSleep()
+            #expect(monitor.release?.tag == "beta-2")
+            #expect(!monitor.isChecking)
+
+            monitor.checkNow()
+            let retry = try #require(monitor.request)
+            if case .idle = monitor.result {} else { Issue.record("Manual retry must clear old details") }
+            #expect(monitor.isChecking)
+            await retry.value
+            if case .current = monitor.result {} else { Issue.record("Successful empty retry must be current") }
+            #expect(monitor.release == nil)
+            #expect(!monitor.isChecking)
+            #expect(Self.pages(in: await recorder.requests) == [1, 1, 1, 1, 2, 1])
+        }
+    }
+
+    @MainActor
+    private final class MonitorContext {
+        let suite = "UpdateCheckTests.\(UUID())"
+        let defaults: UserDefaults
+        let clock = ManualClock()
+
+        init() { defaults = UserDefaults(suiteName: suite)! }
+
+        func clean() { defaults.removePersistentDomain(forName: suite) }
+
+        func makeMonitor(installed: String = "beta-1", checker: UpdateCheck) -> UpdateMonitor {
+            UpdateMonitor(installed: installed, checker: checker, defaults: defaults,
+                          now: { self.clock.now }, monotonicNow: { self.clock.instant },
+                          sleep: clock.sleep)
+        }
+
+        func stop(_ monitor: UpdateMonitor) async {
+            let schedule = monitor.schedule
+            monitor.stop()
+            await schedule?.value
+        }
+
+        func run(_ monitor: UpdateMonitor, automatic: Bool) async throws {
+            monitor.start()
+            if automatic {
+                _ = await clock.nextSleep()
+            } else {
+                monitor.checkNow()
+                let request = try #require(monitor.request)
+                await request.value
+            }
+        }
+    }
+
+    @MainActor
+    private final class ManualClock {
+        var now = Date(timeIntervalSinceReferenceDate: 0)
+        var elapsed: TimeInterval = 0
+        private let origin = ContinuousClock.now
+        var instant: ContinuousClock.Instant { origin.advanced(by: .seconds(elapsed)) }
+        private var sleeper: (id: UUID, continuation: CheckedContinuation<Void, any Error>)?
+        private let delays = AsyncStream<Duration>.makeStream()
+        private lazy var iterator = delays.stream.makeAsyncIterator()
+
+        func sleep(_ delay: Duration) async throws {
+            try Task.checkCancellation()
+            let id = UUID()
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+                    sleeper = (id, continuation)
+                    delays.continuation.yield(delay)
+                }
+            } onCancel: {
+                Task { @MainActor in
+                    guard let sleeper = self.sleeper, sleeper.id == id else { return }
+                    self.sleeper = nil
+                    sleeper.continuation.resume(throwing: CancellationError())
+                }
+            }
+        }
+
+        func nextSleep() async -> Duration? {
+            var next = iterator
+            let delay = await next.next(isolation: MainActor.shared)
+            iterator = next
+            return delay
+        }
+
+        func wake(at seconds: TimeInterval, wallTime: TimeInterval? = nil) {
+            elapsed = seconds
+            now = Date(timeIntervalSinceReferenceDate: wallTime ?? seconds)
+            let previous = sleeper
+            sleeper = nil
+            previous?.continuation.resume()
+        }
+    }
+
     private actor HeldLoader {
         private(set) var requests = 0
         private var waiting: CheckedContinuation<Void, Never>?
