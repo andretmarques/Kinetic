@@ -13,8 +13,9 @@ import sys
 from pathlib import Path
 from urllib.parse import unquote
 
+# Group order matters: match.groups() yields the first non-empty group, and an empty <> or "" target is skipped because it would resolve to the file's folder.
 TARGET = r'(?:<([^<>\n]*)>|((?:[^\s()<]|\([^\s()]*\))(?:[^\s()]|\([^\s()]*\))*))'
-LINK = re.compile(rf"""\]\(\s*{TARGET}|^ {{0,3}}\[[^\]\n]+\]:\s*{TARGET}|(?<![\w-])(?i:src|href)\s*=\s*["']([^"']*)""", re.M)
+LINK = re.compile(rf"""\]\(\s*{TARGET}|^ {{0,3}}\[(?!\^)[^\]\n]+\]:[ \t]*{TARGET}|(?<![\w-])(?i:src|href)\s*=\s*["']([^"']*)""", re.M)
 EXTERNAL = re.compile(r'^([a-z][a-z0-9+.-]*:|//)', re.I)
 
 
@@ -47,6 +48,10 @@ assert broken_links({'README.md': '[a](<Docs/My File.md>) [b](<LICENSE>) [c](Foo
 assert broken_links({'README.md': '[r]: Missing.md\n[s]: <Gone.md> "t"\n[t]: LICENSE\n[a](<No File.md>) [b](No_(1).md)'}, sample) == ['README.md: Missing.md', 'README.md: Gone.md', 'README.md: No File.md', 'README.md: No_(1).md']
 assert broken_links({'README.md': '[a](LICENSE/) [d](Docs/)'}, sample) == ['README.md: LICENSE/']
 assert broken_links({'README.md': '[d](.)'}, []) == ['README.md: .']
+assert broken_links({'README.md': '[^1]: See the spec'}, sample) == []
+assert broken_links({'README.md': '[r]:\nSee the spec'}, sample) == []
+# shortcut: prose that starts with [text]: word is read as a link definition, so a line like this one is reported; escape the bracket or reword if one ever appears.
+assert broken_links({'README.md': '[Verify]: passes on main'}, sample) == ['README.md: passes']
 
 if __name__ == '__main__':
     root = Path(__file__).resolve().parent.parent
