@@ -295,8 +295,7 @@ import Testing
         #expect(state.config.mice["*"]?.pointer.acceleration == .custom)
     }
 
-    // Documents the known limit: "off" forgets the mode, so Custom at the default curve returns as macOS.
-    @Test func customAtTheDefaultCurveTurnsBackOnAsMacOS() {
+    @Test func customAtTheDefaultCurveTurnsBackOnAsCustom() {
         var config = KineticConfig()
         config.mice["*"] = MouseProfile(pointer: PointerSettings(acceleration: .custom))
         var state = AgentState(config: config)
@@ -304,7 +303,32 @@ import Testing
         _ = completeMenu(effects, in: &state)
         let retry = AgentReducer.reduce(&state, .menu(.toggleAcceleration))
         _ = completeMenu(retry, in: &state)
-        #expect(state.config.mice["*"]?.pointer.acceleration == .system)
+        #expect(state.config.mice["*"]?.pointer.acceleration == .custom)
+        #expect(state.config.mice["*"]?.pointer.curve == PointerMath.macOSDefaultScaling)
+    }
+
+    @Test func macOSAtAnyCurveTurnsBackOnAsMacOS() {
+        for curve in [PointerMath.macOSDefaultScaling, 1.0] {
+            var config = KineticConfig()
+            config.mice["*"] = MouseProfile(pointer: PointerSettings(acceleration: .system, curve: curve))
+            var state = AgentState(config: config)
+            _ = completeMenu(AgentReducer.reduce(&state, .menu(.toggleAcceleration)), in: &state)
+            #expect(state.config.mice["*"]?.pointer.acceleration == .off)
+            _ = completeMenu(AgentReducer.reduce(&state, .menu(.toggleAcceleration)), in: &state)
+            #expect(state.config.mice["*"]?.pointer.acceleration == .system)
+            #expect(state.config.mice["*"]?.pointer.curve == curve)
+        }
+    }
+
+    @Test func menuAccelerationRestoresEachProfilesMode() {
+        var (state, mice) = attachedMice(acceleration: [.custom, .system])
+        state.config.mice["*"]?.pointer.acceleration = .custom
+        state.config.mice[mice[1].key]?.pointer.curve = 1.0
+        for key in ["*", mice[0].key, mice[1].key] { state.config.mice[key]?.pointer.acceleration = .off }
+        _ = completeMenu(AgentReducer.reduce(&state, .menu(.toggleAcceleration)), in: &state)
+        #expect(state.config.mice["*"]?.pointer.acceleration == .custom)
+        #expect(state.config.mice[mice[0].key]?.pointer.acceleration == .custom)
+        #expect(state.config.mice[mice[1].key]?.pointer.acceleration == .system)
     }
 
     @Test func menuModelDescribesTheState() {

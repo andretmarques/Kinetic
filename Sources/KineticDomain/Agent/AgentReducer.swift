@@ -164,7 +164,7 @@ public enum AgentReducer: Reducer {
         case .toggleAcceleration:
             let turnsOn = profile.pointer.acceleration == .off
             return edit(state.pointerMouseKeys.map { key in
-                .setAcceleration(mouse: key, turnsOn ? onMode(state.config.mouseProfile(for: key).pointer) : .off)
+                .setAcceleration(mouse: key, turnsOn ? state.config.mouseProfile(for: key).pointer.enabledMode : .off)
             })
         case .toggleFunctionKeys:
             let mode: FKeyMode = state.config.keyboard.fKeyMode == .mac ? .standard : .mac
@@ -191,13 +191,6 @@ public enum AgentReducer: Reducer {
         state.config = config
         state.history = history
         return iconChanged ? [.relaunch] : reduce(&state, .relaunchDeferred)
-    }
-
-    /// The config doesn't keep the mode from before "off", but the curve only moves in Custom mode.
-    // shortcut: a macOS-mode profile whose curve was moved comes back as Custom, and a Custom profile at the default curve comes back as macOS; store the last mode if users notice.
-    private static func onMode(_ pointer: PointerSettings) -> AccelerationMode {
-        guard pointer.acceleration == .off else { return pointer.acceleration }
-        return pointer.curve == PointerSettings().curve ? .system : .custom
     }
 
     private static func apply(_ state: AgentState, force: Bool) -> AgentEffect {
