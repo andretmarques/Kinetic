@@ -225,7 +225,7 @@ import Testing
 
     @Test func retryAndNoOp() throws {
         for reads: [Read] in [
-            [.nilValue, .nilValue], [.invalid("not an array")], [.rows([[:]])],
+            [.nilValue, .rows([aToB])], [.nilValue, .failed], [.invalid("not an array")], [.rows([[:]])],
             [.rows([aToB.merging(["extra": 1]) { first, _ in first }])],
             [.rows([aToB, aToB])], [.boolean], [.fraction], [.negative], [.failed],
             [.rows([aToB]), .nilValue], [.rows([aToB]), .rows([[:]])], [.rows([aToB]), .rows([cToD])]
@@ -284,6 +284,28 @@ import Testing
         mapper.drain()
         #expect(replaced.attempts.isEmpty)
         #expect(unaffected.rows.contains(f11))
+    }
+
+    /// macOS returns no value, rather than an empty list, until something first maps a connected keyboard.
+    @Test func mapsKeyboardWithoutAMapping() throws {
+        let service = Service(11, [])
+        let fixture = try Fixture([service])
+        let mapper = fixture.mapper()
+        service.storage.withLock { $0.reads = [.nilValue, .nilValue] }
+        apply(mapper, config())
+        mapper.drain()
+        #expect(service.rows.contains(f11))
+        #expect(service.rows.contains(altToWin))
+
+        let mapped = service.rows
+        service.storage.withLock { $0.reads = [.nilValue] }
+        apply(mapper, config(), locked: true)
+        mapper.drain()
+        #expect(service.attempts.count == 1, "a missing value never overrides entries known to be there")
+        #expect(service.rows == mapped)
+
+        mapper.restore()
+        #expect(service.rows.isEmpty)
     }
 
     @Test func rejectedWritePreservesIdenticalForeignMapping() throws {
@@ -589,5 +611,19 @@ import Testing
         fixture.mapper().restore()
         #expect(original.rows == [aToB])
         #expect(replacement.attempts.count == 4)
+    }
+
+    @Test func pendingNilIsNotEmpty() throws {
+        let service = Service(11, [])
+        let fixture = try Fixture([service])
+        let mapper = fixture.mapper()
+        service.storage.withLock { $0.nextWrite = .ignore }
+        apply(mapper, config())
+        mapper.drain()
+        #expect(service.attempts.count == 1)
+        service.storage.withLock { $0.reads = [.nilValue, .nilValue] }
+        apply(mapper, config())
+        mapper.drain()
+        #expect(service.attempts.count == 1, "a nil read after an unverified write is not proof that the keyboard is empty")
     }
 }
