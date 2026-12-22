@@ -65,6 +65,14 @@ import Testing
                                    eventNumber: 145).route == .pass)
     }
 
+    @Test func buttonRecoversAfterALostRelease() {
+        var router = InputRouter()
+        for (phase, number, learning) in [(ButtonPhase.down, 145, true), (.down, 146, false), (.up, 146, false)] {
+            #expect(router.routeButton(3, phase: phase, context: context(learning: learning), eventTime: 1, now: 1, eventNumber: Int64(number)).route == .swallow)
+        }
+        #expect(router.routeButton(3, phase: .down, context: context(), eventTime: 2, now: 2, eventNumber: 147).route == .pass)
+    }
+
     private func armedTest(at tick: UInt64 = 10) -> BindingTest {
         BindingTest(id: UUID(), writer: UUID(), mouse: "*", button: 3, issued: 1, phase: .armed(armedAt: tick))
     }

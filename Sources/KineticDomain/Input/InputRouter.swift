@@ -111,6 +111,8 @@ public struct InputRouter: Sendable {
         case .up:
             // Quartz gives matching downs and ups the same event number.
             if let original = heldButtons[button]?.protectedEventNumber, original != eventNumber {
+                // Its own release may be lost, so the next press may replace it.
+                heldButtons[button]?.orphaned = true
                 return (.swallow, nil, nil)
             }
             return (heldButtons.removeValue(forKey: button)?.route ?? .pass, nil, nil)
