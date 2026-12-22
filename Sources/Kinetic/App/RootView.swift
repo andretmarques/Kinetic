@@ -18,6 +18,12 @@ private extension SettingsSection {
     }
 }
 
+/// Where General's row draws the update icon.
+private struct UpdateIconKey: PreferenceKey {
+    static var defaultValue: Anchor<CGRect>? { nil }
+    static func reduce(value: inout Anchor<CGRect>?, nextValue: () -> Anchor<CGRect>?) { value = nextValue() ?? value }
+}
+
 struct RootView: View {
     @Environment(SettingsStore.self) private var store
     @Environment(UpdateMonitor.self) private var updates
@@ -31,20 +37,23 @@ struct RootView: View {
                     Label(section.rawValue, systemImage: section.symbol)
                     if section == .general, updates.release != nil {
                         Spacer()
-                        Button {
-                            sectionBinding.wrappedValue = .general
-                            updatesRequest += 1
-                        } label: {
-                            Image(systemName: "arrow.down.circle")
-                                .foregroundStyle(.secondary)
-                        }
-                        .buttonStyle(.borderless)
-                        .help("Update available")
-                        .accessibilityLabel("Update available")
-                        .accessibilityHint("Show Updates in General")
+                        // The row draws the icon so it follows the selection tint; the button sits over it.
+                        Image(systemName: "arrow.down.circle")
+                            .foregroundStyle(.secondary)
+                            .accessibilityHidden(true)
+                            .anchorPreference(key: UpdateIconKey.self, value: .bounds) { $0 }
                     }
                 }
                 .tag(section)
+            }
+            // Drawn over the list: Tab treats a macOS list as one stop and skips buttons in its rows.
+            .overlayPreferenceValue(UpdateIconKey.self) { icon in
+                if let icon {
+                    GeometryReader { list in
+                        updateButton(size: list[icon].size)
+                            .position(x: list[icon].midX, y: list[icon].midY)
+                    }
+                }
             }
             .navigationSplitViewColumnWidth(min: 170, ideal: 190, max: 220)
             .safeAreaInset(edge: .bottom) {
@@ -79,6 +88,22 @@ struct RootView: View {
             hasStarted = true
             store.send(.started)
         }
+    }
+
+    private func updateButton(size: CGSize) -> some View {
+        Button {
+            sectionBinding.wrappedValue = .general
+            updatesRequest += 1
+        } label: {
+            Color.clear
+                .frame(width: size.width, height: size.height)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.borderless)
+        .contentShape(.focusEffect, Circle())
+        .help("Update available")
+        .accessibilityLabel("Update available")
+        .accessibilityHint("Show Updates in General")
     }
 
     @ViewBuilder
