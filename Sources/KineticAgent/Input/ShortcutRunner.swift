@@ -8,7 +8,7 @@ final class ShortcutRunner: @unchecked Sendable {
     private let executable: URL
     private let timeout: TimeInterval
 
-    init(executable: URL = URL(fileURLWithPath: "/usr/bin/shortcuts"), timeout: TimeInterval = 60) {
+    init(executable: URL = URL(fileURLWithPath: "/usr/bin/shortcuts"), timeout: TimeInterval = .init(ActionFailure.shortcutDeadlineSeconds)) {
         self.executable = executable
         self.timeout = timeout
     }

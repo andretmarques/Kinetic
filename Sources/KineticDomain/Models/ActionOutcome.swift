@@ -20,6 +20,8 @@ public enum ActionFailure: Codable, Equatable, Sendable {
     case shortcutFailed
     case shortcutTimedOut
 
+    public static let shortcutDeadlineSeconds = 60
+
     public static let missionControlPath = "System Settings → Keyboard → Keyboard Shortcuts → Mission Control"
 
     private static let dictationPath = "System Settings → Keyboard → Dictation → Shortcut"
@@ -51,7 +53,7 @@ public enum ActionFailure: Codable, Equatable, Sendable {
         case .shortcutFailed:
             "The shortcut run failed. Try running it in Shortcuts."
         case .shortcutTimedOut:
-            "The shortcut reached the 60-second deadline. Try running it in Shortcuts."
+            "The shortcut reached the \(Self.shortcutDeadlineSeconds)-second deadline. Try running it in Shortcuts."
         }
     }
 }

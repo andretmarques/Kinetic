@@ -11,7 +11,7 @@ A macOS 26 app that makes a PC mouse and keyboard feel native on the Mac ([READM
 | `Kinetic` | The settings app (executable) | [Sources/Kinetic](Sources/Kinetic) |
 | `KineticAgent` | The background login item that applies the settings (executable) | [Sources/KineticAgent](Sources/KineticAgent) |
 | `KineticMenuBar` | The menu bar icon and panel, a dynamic library the agent loads | [Sources/KineticMenuBar](Sources/KineticMenuBar) |
-| Tests | `KineticDomainTests`, `KineticInfrastructureTests` | [Tests](Tests) |
+| Tests | `KineticAgentTests`, `KineticDomainTests`, `KineticInfrastructureTests` | [Tests](Tests) |
 | `Scripts/` | Command-line tools that maintainers and CI run; none ships in the app | [Scripts](Scripts) |
 | `Packaging/` | The Info.plists, the agent's launch plist and the icon that `build.sh` copies into the app | [Packaging](Packaging) |
 | `Branding/` | Icon sources (SVG layers), the 1024 px icon, the menu bar glyph and the README animation | [Branding](Branding) |
