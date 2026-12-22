@@ -5,6 +5,7 @@
 # Paths are compared as strings with exact case, because macOS file systems ignore case.
 # Release notes are checked too, so moving a file that a shipped note links to means editing that note.
 # shortcut: links inside code spans and fences are checked too; skip them if an example link ever needs to.
+# shortcut: a reference definition whose target sits on the next line is skipped, and an unreadable or non-UTF-8 .md file stops the run with its path; reformat the definition if one ever appears.
 # shortcut: srcset is not checked, and a relative name with a colon (Notes:v2.md) counts as a URL; write ./Notes:v2.md to have it checked.
 import posixpath
 import re

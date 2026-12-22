@@ -91,7 +91,7 @@ Task { @MainActor in
         }
         exit(EXIT_SUCCESS)
     } catch {
-        FileHandle.standardError.write(Data("make-icon failed: \(error)\n".utf8))
+        FileHandle.standardError.write(Data("make-icon failed: \(error.localizedDescription)\n".utf8))
         exit(EXIT_FAILURE)
     }
 }

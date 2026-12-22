@@ -633,7 +633,7 @@ verify_workflow() {
         grep -Fq '    runs-on: macos-26' "$workflow" &&
         grep -Fq 'persist-credentials: false' "$workflow" &&
         grep -Fq 'run: bash Scripts/release-workflow.test.sh all' "$workflow" &&
-        grep -Eq '^ +run: python3 Scripts/check-links[.]py$' "$workflow" &&
+        grep -Eq '^ +(- )?run: python3 Scripts/check-links[.]py$' "$workflow" &&
         grep -Fq 'run: swift test' "$workflow" && grep -Fq 'run: ./build.sh release' "$workflow" ||
         fail "Verify is missing a check or read-only checkout"
     if grep -Eq 'secrets[.]|^[[:space:]]+tags:|contents: write|pull_request_target' "$workflow"; then
