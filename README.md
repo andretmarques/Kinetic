@@ -119,9 +119,9 @@ Each external keyboard model gets its own switches:
 
 Click any key in the grid to give it a different action. F-key settings apply to every keyboard, including Fn+F-keys on your Mac's own, because macOS doesn't say which keyboard a key came from.
 
-For remaps applied directly to a keyboard, an existing mapping for the same key takes precedence. The Alt and Win swap can apply to some keys while others keep their existing mappings. Kinetic can add a mapping once its key is free, such as after a reconnect that resets the keyboard’s map. If macOS cannot report the current mappings, Kinetic leaves them alone.
+For remaps applied directly to a keyboard, an existing mapping for the same key takes precedence. The Alt and Win swap can apply to some keys while others keep their existing mappings. Kinetic can add a mapping once its key is free, such as after a reconnect that resets the keyboard’s map. If macOS returns no value for a keyboard’s current mappings and Kinetic has none of its own recorded there, Kinetic treats the keyboard as unmapped and writes its mappings, which can replace one that another tool set. If Kinetic has a mapping recorded there, or cannot read what macOS returns, it leaves the keyboard alone.
 
-Pausing, hiding a keyboard or quitting removes only Kinetic’s confirmed mappings that still match the keyboard’s current map. Unverified changes and mappings left by older versions can stay until the keyboard resets or the Mac restarts.
+Pausing, hiding a keyboard or quitting removes only Kinetic’s confirmed mappings that still match the keyboard’s current map. Unverified changes, mappings left by older versions, and a previously confirmed mapping whose later write was cut off by a crash or a failed save can stay until the keyboard resets or the Mac restarts.
 
 **Need a real F5?** A PC keyboard's Fn key never reaches macOS, so hold **Right Control** to get the other mode, or choose a different key under **Hold for the other mode**. Double-tap that key to flip the mode until you double-tap it again, pause Kinetic, or the Mac-F-key keyboard disconnects. You can also make standard F1–F12 the default under **F-keys do**.
 
