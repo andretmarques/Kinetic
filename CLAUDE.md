@@ -11,7 +11,7 @@ A macOS 26 app that makes a PC mouse and keyboard feel native on the Mac ([READM
 | `Kinetic` | The settings app (executable) | [Sources/Kinetic](Sources/Kinetic) |
 | `KineticAgent` | The background login item that applies the settings (executable) | [Sources/KineticAgent](Sources/KineticAgent) |
 | `KineticMenuBar` | The menu bar icon and panel, a dynamic library the agent loads | [Sources/KineticMenuBar](Sources/KineticMenuBar) |
-| Tests | `KineticDomainTests`, `KineticInfrastructureTests` | [Tests](Tests) |
+| Tests | `KineticAgentTests`, `KineticDomainTests`, `KineticInfrastructureTests` | [Tests](Tests) |
 | `Scripts/` | Command-line tools that maintainers and CI run; none ships in the app | [Scripts](Scripts) |
 | `Packaging/` | The Info.plists, the agent's launch plist and the icon that `build.sh` copies into the app | [Packaging](Packaging) |
 | `Branding/` | Icon sources (SVG layers), the 1024 px icon, the menu bar glyph and the README animation | [Branding](Branding) |
@@ -21,6 +21,10 @@ A macOS 26 app that makes a PC mouse and keyboard feel native on the Mac ([READM
 [The Settings window](Sources/Kinetic/App/KineticApp.swift) owns the [update monitor](Sources/KineticInfrastructure/UpdateMonitor.swift). The monitor uses the [GitHub release lookup](Sources/KineticInfrastructure/UpdateCheck.swift) for automatic and manual checks.
 
 The agent’s [keyboard mapper](Sources/KineticInfrastructure/KeyMapper.swift) handles all of Kinetic’s per-service HID key map writes on one queue. The `keyboard-claims.json` file beside the config tracks ownership by service for the current macOS boot. Before changing a service’s map, the mapper clears its confirmed claims on disk and marks proposed mappings as pending. If it skips the write or the service rejects it, the mapper saves only prior claims that still match. After an accepted write, it confirms additions only when the same service returns the exact target map. If verification or the final save fails, cleanup leaves uncertain rows alone because another tool may have recreated them.
+
+## Action results
+
+The background agent owns action outcomes because it observes event dispatch and system tool exits. See [ActionOutcome](Sources/KineticDomain/Models/ActionOutcome.swift) for the result contract. Settings reads the current failure from the agent status and shows it only while the writer is confirmed live. Profile navigation also checks that the reported profile matches the saved settings.
 
 ## Commands
 

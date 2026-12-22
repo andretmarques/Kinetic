@@ -50,6 +50,7 @@ public struct SettingsState: Equatable, Sendable {
     public var status: AgentStatus
     public var agentRunning = false
     public var section: SettingsSection? = .pointer
+    fileprivate var hasLiveStatusWriter = false
     public fileprivate(set) var liveProfile: MouseProfileUse = .unavailable
     public fileprivate(set) var pendingProfile: PendingProfile?
     public fileprivate(set) var profileClickCutoff: TimeInterval = -.infinity
@@ -129,6 +130,11 @@ public struct SettingsState: Equatable, Sendable {
         if !agentRunning { return .notRunning }
         if !isListening || !accessibilityGranted { return .needsPermissions }
         return nil
+    }
+
+    public var actionGuidance: String? {
+        guard hasLiveStatusWriter, agentRunning, banner == nil, !config.paused else { return nil }
+        return status.actionFailure?.guidance
     }
 
     public var health: AgentHealth {
@@ -222,7 +228,8 @@ public enum SettingsReducer: Reducer {
 
         case let .statusLoaded(status, live):
             state.status = status
-            state.liveProfile = live ? state.confirmedProfile(from: status) : .unavailable
+            state.hasLiveStatusWriter = live && state.agentRunning
+            state.liveProfile = state.hasLiveStatusWriter ? state.confirmedProfile(from: status) : .unavailable
             reconcileSelection(&state)
             return []
 
@@ -230,6 +237,7 @@ public enum SettingsReducer: Reducer {
             if !isRunning && state.agentRunning {
                 state.pendingProfile = nil
                 state.profileClickCutoff = max(state.profileClickCutoff, now)
+                state.hasLiveStatusWriter = false
                 state.liveProfile = .unavailable
             }
             state.agentRunning = isRunning
@@ -240,6 +248,7 @@ public enum SettingsReducer: Reducer {
             state.recovery.wasQuitByUser = true
             state.agentRunning = false
             state.pendingProfile = nil
+            state.hasLiveStatusWriter = false
             state.liveProfile = .unavailable
             return []
 
@@ -277,6 +286,7 @@ public enum SettingsReducer: Reducer {
         case let .expireProfile(id, _):
             guard let pending = state.pendingProfile, pending.id == id else { return [] }
             finishProfile(&state, pending: pending)
+            state.hasLiveStatusWriter = false
             state.liveProfile = .unavailable
             return []
 

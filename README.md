@@ -102,7 +102,7 @@ Everything lives in five sections of the settings window. Changes apply straight
    - **Custom:** any keyboard shortcut, any app, or a macOS Shortcut
 3. Leave the screen to use it. While **Buttons** is open, pressing a button only identifies it.
 
-The left and right buttons can't be remapped. Jumping to a numbered desktop needs "Switch to Desktop" turned on in **System Settings → Keyboard → Keyboard Shortcuts → Mission Control**.
+The left and right buttons can't be remapped. If Settings says “Switch to Desktop 2” is off, turn it on in **System Settings → Keyboard → Keyboard Shortcuts → Mission Control**. Press the same mouse button or F-key again. Settings clears the message when Kinetic sends the shortcut. You can tell it worked when macOS switches desktops.
 
 The **Editing** picker selects which mouse settings you change. **Scrolling** and **Buttons** also show the profile Kinetic is using. A lone enabled mouse uses its own profile if it has one and **All Mice** otherwise. With several enabled mice, scrolling and buttons use **All Mice** because macOS can't tell which mouse sent the event. Pointer speed still applies per mouse. Click **Open active profile** to edit the live profile in the current section.
 
