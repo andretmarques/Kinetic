@@ -4,8 +4,7 @@ import KineticDomain
 import KineticInfrastructure
 import os
 
-/// Owns the CGEventTap on its own thread, so work on the main thread can never stall input.
-/// Every decision is made by `InputRouter`; this class only translates to and from CGEvent.
+/// Owns the CGEventTap on its own thread. InputRouter owns routing and the mailbox authorizes test claims.
 final class EventTap: @unchecked Sendable {
     private struct Shared {
         var rules = InputRules()
@@ -13,6 +12,17 @@ final class EventTap: @unchecked Sendable {
         var isActive = false
         var isLocked = false
         var tap: CFMachPort?
+        var router = InputRouter()
+        var claimedTest: UUID?
+
+        var context: InputContext {
+            InputContext(rules: rules, isLearning: learnUntil > ProcessInfo.processInfo.systemUptime, isLocked: isLocked)
+        }
+
+        var tapIsEnabled: Bool {
+            guard isActive, let tap else { return false }
+            return CGEvent.tapIsEnabled(tap: tap)
+        }
     }
 
     private static let learnLease: TimeInterval = 2.5
@@ -23,19 +33,53 @@ final class EventTap: @unchecked Sendable {
 
     private let runAction: @MainActor @Sendable (KineticAction, CGPoint?) -> Void
     private let shared = OSAllocatedUnfairLock(initialState: Shared())
-    private var router = InputRouter()
+    private let uptime: @Sendable () -> UInt64
+    private let testUsable: (@Sendable () -> Bool)?
+    private let recordTestClaim: @Sendable (BindingTest, (() -> Bool) -> Void) -> Void
+
+    typealias ButtonDecision = (route: ButtonRoute, command: InputCommand?, claimed: UUID?)
 
     var onStateChange: (@Sendable () -> Void)?
 
-    init(run: @escaping @MainActor @Sendable (KineticAction, CGPoint?) -> Void) {
+    @MainActor var onTestClaim: (@MainActor @Sendable (UUID, InputCommand?, CGPoint) -> Void)?
+
+    init(
+        uptime: @escaping @Sendable () -> UInt64 = { DispatchTime.now().uptimeNanoseconds },
+        testUsable: (@Sendable () -> Bool)? = nil,
+        recordTestClaim: @escaping @Sendable (BindingTest, (() -> Bool) -> Void) -> Void,
+        run: @escaping @MainActor @Sendable (KineticAction, CGPoint?) -> Void
+    ) {
+        self.uptime = uptime
+        self.testUsable = testUsable
+        self.recordTestClaim = recordTestClaim
         self.runAction = run
     }
 
-    var isActive: Bool {
+    var isActive: Bool { shared.withLock { $0.tapIsEnabled } }
+
+    func installTest(_ test: BindingTest, action: KineticAction) -> Bool {
         shared.withLock { state in
-            guard state.isActive, let tap = state.tap else { return false }
-            return CGEvent.tapIsEnabled(tap: tap)
+            guard testUsable?() ?? state.tapIsEnabled, state.rules.isEnabled,
+                  state.claimedTest == nil, state.router.arm(test, action: action, now: uptime()) else { return false }
+            state.learnUntil = 0
+            return true
         }
+    }
+
+    func hasPendingTest(_ id: UUID) -> Bool {
+        shared.withLock { $0.router.armedID == id }
+    }
+
+    func retireTest(_ id: UUID) -> Bool {
+        shared.withLock { state in
+            guard state.claimedTest != id else { return false }
+            _ = state.router.cancel(id)
+            return true
+        }
+    }
+
+    func finishTest(_ id: UUID) {
+        shared.withLock { if $0.claimedTest == id { $0.claimedTest = nil } }
     }
 
     var isLocked: Bool {
@@ -53,6 +97,7 @@ final class EventTap: @unchecked Sendable {
 
     func update(rules: InputRules) {
         let lockCleared = shared.withLock { state in
+            if rules != state.rules, let id = state.router.armedID { _ = state.router.cancel(id) }
             state.rules = rules
             let cleared = state.isLocked && rules.activeSubstitute == nil
             if cleared {
@@ -67,7 +112,9 @@ final class EventTap: @unchecked Sendable {
 
     func renewLearnMode() {
         let expiry = ProcessInfo.processInfo.systemUptime + Self.learnLease
-        shared.withLock { $0.learnUntil = expiry }
+        shared.withLock { state in
+            if state.router.armedID == nil { state.learnUntil = expiry }
+        }
     }
 
     func stopLearnMode() {
@@ -75,10 +122,18 @@ final class EventTap: @unchecked Sendable {
     }
 
     func reviveIfDisabled() {
-        let tap = shared.withLock { $0.tap }
-        if let tap, !CGEvent.tapIsEnabled(tap: tap) {
-            CGEvent.tapEnable(tap: tap, enable: true)
+        recoverTap(interrupted: false)
+    }
+
+    private func recoverTap(interrupted: Bool) {
+        let changed = shared.withLock { state in
+            let disabled = state.tap.map { !CGEvent.tapIsEnabled(tap: $0) } ?? false
+            guard interrupted || disabled else { return false }
+            state.router.tapWasReenabled()
+            if let tap = state.tap, disabled { CGEvent.tapEnable(tap: tap, enable: true) }
+            return true
         }
+        if changed { onStateChange?() }
     }
 
     private func run() {
@@ -124,57 +179,77 @@ final class EventTap: @unchecked Sendable {
         )
     }
 
-    private func handle(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
+    func handle(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            reviveIfDisabled()
-            router.tapWasReenabled()
+            recoverTap(interrupted: true)
             return Unmanaged.passUnretained(event)
         }
         if event.getIntegerValueField(.eventSourceUserData) == EventPoster.tag {
             return Unmanaged.passUnretained(event)
         }
 
-        let context = makeContext()
         switch type {
         case .otherMouseDown:
-            return handleButton(event, phase: .down, context: context)
+            return handleButton(event, phase: .down)
         case .otherMouseDragged:
-            return handleButton(event, phase: .dragged, context: context)
+            return handleButton(event, phase: .dragged)
         case .otherMouseUp:
-            return handleButton(event, phase: .up, context: context)
+            return handleButton(event, phase: .up)
         case .keyDown:
-            return handleKey(event, isDown: true, context: context)
+            return handleKey(event, isDown: true)
         case .keyUp:
-            return handleKey(event, isDown: false, context: context)
+            return handleKey(event, isDown: false)
         case .flagsChanged:
-            handleFlags(event, context: context)
-        case .scrollWheel where context.rules.isEnabled:
-            rewriteScroll(event, rules: context.rules)
+            handleFlags(event)
+        case .scrollWheel:
+            let rules = shared.withLock { $0.rules }
+            if rules.isEnabled { rewriteScroll(event, rules: rules) }
         case SystemEvent.type:
-            return handleSystemEvent(event, context: context)
+            return handleSystemEvent(event)
         default:
             break
         }
         return Unmanaged.passUnretained(event)
     }
 
-    private func makeContext() -> InputContext {
-        let now = ProcessInfo.processInfo.systemUptime
-        return shared.withLock { state in
-            InputContext(rules: state.rules, isLearning: state.learnUntil > now, isLocked: state.isLocked)
+    func routeButton(_ button: Int, phase: ButtonPhase, timestamp: UInt64, eventNumber: Int64) -> ButtonDecision {
+        @Sendable func route(_ state: inout Shared, authorize: (BindingTest) -> Bool = { _ in false }) -> ButtonDecision {
+            let result = state.router.routeButton(button, phase: phase, context: state.context, eventTime: timestamp,
+                                                  now: uptime(), eventNumber: eventNumber, authorizeClaim: authorize)
+            if let id = result.claimed { state.claimedTest = id }
+            return result
         }
+
+        let (decision, candidate) = shared.withLock { state -> (ButtonDecision?, BindingTest?) in
+            if phase == .down, let candidate = state.router.claimCandidate(
+                button, context: state.context, eventTime: timestamp, now: uptime()
+            ) {
+                return (nil, candidate)
+            }
+            return (route(&state), nil)
+        }
+        if let decision { return decision }
+
+        var claimedDecision: ButtonDecision?
+        if let candidate {
+            recordTestClaim(candidate) { persist in
+                claimedDecision = shared.withLock { state in
+                    let usable = testUsable?() ?? state.tapIsEnabled
+                    return route(&state) { $0 == candidate && usable && persist() }
+                }
+            }
+        }
+        return claimedDecision ?? shared.withLock { route(&$0) }
     }
 
-    private func handleButton(_ event: CGEvent, phase: ButtonPhase, context: InputContext) -> Unmanaged<CGEvent>? {
+    private func handleButton(_ event: CGEvent, phase: ButtonPhase) -> Unmanaged<CGEvent>? {
         let button = Int(event.getIntegerValueField(.mouseEventButtonNumber))
-        let (route, command) = router.routeButton(button, phase: phase, context: context)
-        perform(command, location: event.location)
+        let eventNumber = event.getIntegerValueField(.mouseEventNumber)
+        let (route, command, claimed) = routeButton(button, phase: phase, timestamp: event.timestamp, eventNumber: eventNumber)
 
         switch route {
-        case .pass:
+        case .pass, .swallow:
             break
-        case .swallow:
-            return nil
         case .asMiddle:
             event.setIntegerValueField(.mouseEventButtonNumber, value: 2)
         case .asRight:
@@ -185,17 +260,25 @@ final class EventTap: @unchecked Sendable {
             }
             event.setIntegerValueField(.mouseEventButtonNumber, value: 1)
         }
-        return Unmanaged.passUnretained(event)
+        let point = event.location
+        if let claimed {
+            DispatchQueue.main.async { [self] in onTestClaim?(claimed, command, point) }
+        } else {
+            perform(command, location: point)
+        }
+        return route == .swallow ? nil : Unmanaged.passUnretained(event)
     }
 
-    private func handleKey(_ event: CGEvent, isDown: Bool, context: InputContext) -> Unmanaged<CGEvent>? {
-        let (route, command) = router.routeKey(
-            code: UInt16(event.getIntegerValueField(.keyboardEventKeycode)),
-            isDown: isDown,
-            isRepeat: event.getIntegerValueField(.keyboardEventAutorepeat) != 0,
-            flags: event.flags.rawValue,
-            context: context
-        )
+    private func handleKey(_ event: CGEvent, isDown: Bool) -> Unmanaged<CGEvent>? {
+        let (route, command) = shared.withLock { state in
+            state.router.routeKey(
+                code: UInt16(event.getIntegerValueField(.keyboardEventKeycode)),
+                isDown: isDown,
+                isRepeat: event.getIntegerValueField(.keyboardEventAutorepeat) != 0,
+                flags: event.flags.rawValue,
+                context: state.context
+            )
+        }
         perform(command, location: nil)
 
         switch route {
@@ -209,7 +292,7 @@ final class EventTap: @unchecked Sendable {
         return Unmanaged.passUnretained(event)
     }
 
-    private func handleSystemEvent(_ event: CGEvent, context: InputContext) -> Unmanaged<CGEvent>? {
+    private func handleSystemEvent(_ event: CGEvent) -> Unmanaged<CGEvent>? {
         guard
             let subtypeField = SystemEvent.subtypeField,
             let data1Field = SystemEvent.data1Field,
@@ -218,29 +301,33 @@ final class EventTap: @unchecked Sendable {
             return Unmanaged.passUnretained(event)
         }
         let data1 = event.getIntegerValueField(data1Field)
-        let route = router.routeMediaKey(
-            type: Int((data1 >> 16) & 0xFFFF),
-            isDown: (data1 >> 8) & 0xFF == 0x0A,
-            flags: CGEventSource.flagsState(.combinedSessionState).rawValue,
-            context: context
-        )
+        let flags = CGEventSource.flagsState(.combinedSessionState).rawValue
+        let route = shared.withLock { state in
+            state.router.routeMediaKey(
+                type: Int((data1 >> 16) & 0xFFFF),
+                isDown: (data1 >> 8) & 0xFF == 0x0A,
+                flags: flags,
+                context: state.context
+            )
+        }
         guard case let .asFunctionKey(code, isDown, flags) = route else { return Unmanaged.passUnretained(event) }
         // Bit 0 marks a held key's repeats; real F-key events carry the fn flag.
         EventPoster.key(code, isDown: isDown, isRepeat: data1 & 1 != 0, flags: flags | KeyCombo.fn)
         return nil
     }
 
-    private func handleFlags(_ event: CGEvent, context: InputContext) {
-        let didFlip = router.routeFlags(
-            keyCode: UInt16(event.getIntegerValueField(.keyboardEventKeycode)),
-            flags: event.flags.rawValue,
-            now: ProcessInfo.processInfo.systemUptime,
-            context: context
-        )
-        if didFlip {
-            shared.withLock { $0.isLocked.toggle() }
-            onStateChange?()
+    private func handleFlags(_ event: CGEvent) {
+        let didFlip = shared.withLock { state in
+            let flipped = state.router.routeFlags(
+                keyCode: UInt16(event.getIntegerValueField(.keyboardEventKeycode)),
+                flags: event.flags.rawValue,
+                now: ProcessInfo.processInfo.systemUptime,
+                context: state.context
+            )
+            if flipped { state.isLocked.toggle() }
+            return flipped
         }
+        if didFlip { onStateChange?() }
     }
 
     private func rewriteScroll(_ event: CGEvent, rules: InputRules) {

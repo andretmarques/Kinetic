@@ -42,7 +42,35 @@ public struct InputContext: Sendable {
 public struct InputRouter: Sendable {
     private static let doubleTapWindow: TimeInterval = 0.35
 
-    private var heldButtons: [Int: ButtonRoute] = [:]
+    private struct HeldButton {
+        let route: ButtonRoute
+        let protectedEventNumber: Int64?
+        var orphaned = false
+    }
+
+    private struct Arm {
+        let test: BindingTest
+        let action: KineticAction
+        let installedAt: UInt64
+    }
+
+    private var pending: Arm?
+    private var heldButtons: [Int: HeldButton] = [:]
+
+    public var armedID: UUID? { pending?.test.id }
+
+    public mutating func arm(_ test: BindingTest, action: KineticAction, now: UInt64) -> Bool {
+        guard pending == nil, case let .armed(tick) = test.phase, tick <= now, now < test.deadline,
+              (2..<Int.max).contains(test.button), action.category == .mouse else { return false }
+        pending = Arm(test: test, action: action, installedAt: now)
+        return true
+    }
+
+    public mutating func cancel(_ id: UUID) -> Bool {
+        guard pending?.test.id == id else { return false }
+        pending = nil
+        return true
+    }
     private var swallowedKeys: Set<UInt16> = []
     private var substituteIsDown = false
     private var convertedMediaKeys: [Int: UInt16] = [:]
@@ -55,15 +83,55 @@ public struct InputRouter: Sendable {
         phase: ButtonPhase,
         context: InputContext
     ) -> (route: ButtonRoute, command: InputCommand?) {
+        let result = routeButton(button, phase: phase, context: context, eventTime: 0,
+                                 now: DispatchTime.now().uptimeNanoseconds)
+        return (result.route, result.command)
+    }
+
+    public func claimCandidate(_ button: Int, context: InputContext, eventTime: UInt64, now: UInt64) -> BindingTest? {
+        guard let pending, pending.test.button == button, context.rules.isEnabled,
+              heldButtons[button] == nil || heldButtons[button]?.orphaned == true,
+              eventTime != 0, pending.installedAt <= eventTime, eventTime <= now, now < pending.test.deadline else {
+            return nil
+        }
+        return pending.test
+    }
+
+    public mutating func routeButton(
+        _ button: Int, phase: ButtonPhase, context: InputContext, eventTime: UInt64, now: UInt64, eventNumber: Int64 = 0,
+        authorizeClaim: (BindingTest) -> Bool = { _ in true }
+    ) -> (route: ButtonRoute, command: InputCommand?, claimed: UUID?) {
+        guard button >= 2, button < Int.max else { return (.pass, nil, nil) }
+        if let pending, now >= pending.test.deadline || !context.rules.isEnabled {
+            self.pending = nil
+        }
         switch phase {
-        case .down:
-            let (route, command) = decideButton(button, context: context)
-            heldButtons[button] = route
-            return (route, command)
         case .dragged:
-            return (heldButtons[button] ?? .pass, nil)
+            return (heldButtons[button]?.route ?? .pass, nil, nil)
         case .up:
-            return (heldButtons.removeValue(forKey: button) ?? .pass, nil)
+            // Quartz gives matching downs and ups the same event number.
+            if let original = heldButtons[button]?.protectedEventNumber, original != eventNumber {
+                // Its own release may be lost, so the next press may replace it.
+                heldButtons[button]?.orphaned = true
+                return (.swallow, nil, nil)
+            }
+            return (heldButtons.removeValue(forKey: button)?.route ?? .pass, nil, nil)
+        case .down:
+            if heldButtons[button]?.orphaned == true { heldButtons.removeValue(forKey: button) }
+            if heldButtons[button]?.protectedEventNumber != nil { return (.swallow, nil, nil) }
+            var ordinary = context
+            if pending != nil { ordinary.isLearning = false }
+            if let pending, claimCandidate(button, context: context, eventTime: eventTime, now: now) != nil {
+                self.pending = nil
+                if authorizeClaim(pending.test) {
+                    let (route, command) = routeAction(pending.action)
+                    heldButtons[button] = HeldButton(route: route, protectedEventNumber: eventNumber)
+                    return (route, command, pending.test.id)
+                }
+            }
+            let (route, command) = decideButton(button, context: ordinary)
+            heldButtons[button] = HeldButton(route: route, protectedEventNumber: ordinary.isLearning ? eventNumber : nil)
+            return (route, command, nil)
         }
     }
 
@@ -158,6 +226,10 @@ public struct InputRouter: Sendable {
         substituteIsDown = false
         // A release may have been lost while the tap was off.
         convertedMediaKeys.removeAll()
+        pending = nil
+        for button in Array(heldButtons.keys) {
+            heldButtons[button]?.orphaned = true
+        }
     }
 
     private func decideButton(_ button: Int, context: InputContext) -> (ButtonRoute, InputCommand?) {
@@ -167,6 +239,10 @@ public struct InputRouter: Sendable {
         guard context.rules.isEnabled, let action = context.rules.buttonActions[button] else {
             return (.pass, nil)
         }
+        return routeAction(action)
+    }
+
+    private func routeAction(_ action: KineticAction) -> (ButtonRoute, InputCommand?) {
         switch action {
         case .middleClick: return (.asMiddle, nil)
         case .rightClick: return (.asRight, nil)
