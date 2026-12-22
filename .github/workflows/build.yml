@@ -19,6 +19,9 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Check Markdown links
+        run: python3 Scripts/check-links.py
+
       - name: Show toolchain
         run: swift --version && xcodebuild -version
 
