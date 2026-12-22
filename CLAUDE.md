@@ -1,6 +1,6 @@
 # Kinetic
 
-A macOS 26 app that makes a PC mouse and keyboard feel native on the Mac ([README](README.md)).
+A macOS 26 app that makes a PC mouse and keyboard feel native on the Mac ([README](README.md)). [STRUCTURE.md](STRUCTURE.md) has the rules for where files and facts go.
 
 ## Where things live
 
@@ -12,7 +12,7 @@ A macOS 26 app that makes a PC mouse and keyboard feel native on the Mac ([READM
 | `KineticAgent` | The background login item that applies the settings (executable) | [Sources/KineticAgent](Sources/KineticAgent) |
 | `KineticMenuBar` | The menu bar icon and panel, a dynamic library the agent loads | [Sources/KineticMenuBar](Sources/KineticMenuBar) |
 | Tests | `KineticDomainTests`, `KineticInfrastructureTests` | [Tests](Tests) |
-| `Scripts/` | Release scripts and fixtures, plus the app icon renderer | [Scripts](Scripts) |
+| `Scripts/` | Command-line tools that maintainers and CI run; none ships in the app | [Scripts](Scripts) |
 | `Packaging/` | The Info.plists, the agent's launch plist and the icon that `build.sh` copies into the app | [Packaging](Packaging) |
 | `Branding/` | Icon sources (SVG layers), the 1024 px icon, the menu bar glyph and the README animation | [Branding](Branding) |
 | `ReleaseNotes/` | One file per release, named after its version (the tag without a leading `v`) | [ReleaseNotes](ReleaseNotes) |
@@ -39,7 +39,7 @@ Buttons tests use the saved assignment for the row shown in Settings, even when 
 
 ## Release
 
-Feature and release PRs target `dev`. The [Verify workflow](.github/workflows/build.yml) runs the release fixtures, Swift tests and universal build. Merge a PR once Verify passes for its reviewed head. `main` tracks the commit shipped in the published release.
+Feature and release PRs target `dev`. The [Verify workflow](.github/workflows/build.yml) checks the Markdown links, then runs the release fixtures, Swift tests and universal build. Merge a PR once Verify passes for its reviewed head. `main` tracks the commit shipped in the published release.
 
 1. In a release PR, set `CFBundleShortVersionString` in [both bundle plists](Packaging) to the release version. Give both bundles the same `CFBundleVersion`, greater than the builds on `main` and in any managed release awaiting promotion. Add `ReleaseNotes/<version>.md` with a first line of `# Codename` followed by the release notes.
 2. After the PR merges, sync a clean `dev` checkout with `origin/dev` and run `Scripts/release.sh <version>`. The [draft workflow](.github/workflows/release.yml) signs and notarizes the DMG from that commit. Follow it with `gh run list --workflow release.yml --branch dev`.
