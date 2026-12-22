@@ -286,7 +286,7 @@ import Testing
         #expect(unaffected.rows.contains(f11))
     }
 
-    /// macOS returns no value, rather than an empty list, until something first maps a connected keyboard.
+    /// Assumes macOS returns no value, rather than an empty list, until something first maps a connected keyboard (not proven natively).
     @Test func mapsKeyboardWithoutAMapping() throws {
         let service = Service(11, [])
         let fixture = try Fixture([service])
@@ -297,15 +297,19 @@ import Testing
         #expect(service.rows.contains(f11))
         #expect(service.rows.contains(altToWin))
 
+        service.storage.withLock {
+            $0.rows.append(aToB)
+            $0.reads = [.nilValue, .nilValue]
+        }
         let mapped = service.rows
-        service.storage.withLock { $0.reads = [.nilValue] }
         apply(mapper, config(), locked: true)
         mapper.drain()
         #expect(service.attempts.count == 1, "a missing value never overrides entries known to be there")
         #expect(service.rows == mapped)
 
+        service.storage.withLock { $0.reads = [] }
         mapper.restore()
-        #expect(service.rows.isEmpty)
+        #expect(service.rows == [aToB])
     }
 
     @Test func rejectedWritePreservesIdenticalForeignMapping() throws {
