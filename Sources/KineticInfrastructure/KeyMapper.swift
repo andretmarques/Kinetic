@@ -78,8 +78,10 @@ public final class KeyMapper: Sendable {
             let key = "\(identity.id)/\(identity.model)"
             let wanted = desired[identity.model] ?? []
             let previous = state.claims[key]
+            // Assumption, not yet proven natively: macOS gives no value until a keyboard's first mapping. With entries of ours owned or pending, no value is a failed read.
+            let mayBeUnmapped = (previous?.owned.isEmpty ?? true) && (previous?.pending.isEmpty ?? true)
             guard previous != nil || !wanted.isEmpty,
-                  let rows = Self.snapshot(service), service.identity() == identity else { continue }
+                  let rows = Self.snapshot(service, mayBeUnmapped: mayBeUnmapped), service.identity() == identity else { continue }
             let owned = rows.filter { previous?.owned.contains($0) == true }
             let pending = rows.filter { previous?.pending.contains($0) == true }
             let foreign = rows.filter { !owned.contains($0) }
@@ -92,7 +94,7 @@ public final class KeyMapper: Sendable {
                 // A failed final save must not authorize cleanup of a recreated pair.
                 state.claims[key] = Claim(owned: [], pending: pending + additions)
                 try ConfigRepository.writeAtomically(state, to: journal)
-                if let latest = Self.snapshot(service), service.identity() == identity {
+                if let latest = Self.snapshot(service, mayBeUnmapped: mayBeUnmapped), service.identity() == identity {
                     if latest != rows {
                         confirmed = owned.filter { latest.contains($0) }
                     } else if service.write(target) {
@@ -117,8 +119,10 @@ public final class KeyMapper: Sendable {
         return Set(sources).count == rows.count && rows.allSatisfy { $0.count == 2 && $0[destination] != nil }
     }
 
-    private static func snapshot(_ service: KeyboardService) -> [Row]? {
-        guard let raw = (try? service.read()) as? [[String: Any]] else { return nil }
+    private static func snapshot(_ service: KeyboardService, mayBeUnmapped: Bool = false) -> [Row]? {
+        guard case let .success(value) = Result(catching: service.read) else { return nil }
+        if value == nil, mayBeUnmapped { return [] }
+        guard let raw = value as? [[String: Any]] else { return nil }
         var rows: [Row] = []
         for row in raw {
             guard row.count == 2, let from = KeyboardService.unsigned(row[source]),

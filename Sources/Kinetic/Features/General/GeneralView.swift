@@ -7,6 +7,7 @@ struct GeneralView: View {
     @Environment(SettingsStore.self) private var store
     @Environment(UpdateMonitor.self) private var updates
     @State private var isConfirmingReset = false
+    @State private var resetSnapshot: ConfigSnapshot?
     @FocusState private var releaseLinkFocused: Bool
 
     var body: some View {
@@ -27,12 +28,15 @@ struct GeneralView: View {
             }
         }
         .navigationTitle("General")
-        .confirmationDialog("Reset all Kinetic settings?", isPresented: $isConfirmingReset) {
+        .confirmationDialog("Reset all Kinetic settings?", isPresented: $isConfirmingReset, presenting: resetSnapshot) { shown in
             Button("Reset", role: .destructive) {
-                store.send(.resetToDefaults)
+                store.send(.resetToDefaults(expected: shown))
             }
-        } message: {
-            Text("This removes every mouse profile, button mapping and keyboard setting. You can't undo it, but you can Export first.")
+        } message: { _ in
+            Text("Reset clears your profiles and mappings. You can restore them until the next import or reset.")
+        }
+        .onChange(of: isConfirmingReset) { _, isPresented in
+            if !isPresented { resetSnapshot = nil }
         }
     }
 
@@ -50,7 +54,7 @@ struct GeneralView: View {
                 }
             }
             Toggle(
-                "Keep Kinetic on, including after login",
+                "Keep Kinetic on (startup preference)",
                 isOn: store.binding(\.isAgentEnabled) { .setAgentEnabled($0) }
             )
             Toggle(
@@ -127,7 +131,18 @@ struct GeneralView: View {
                 }
                 Spacer()
                 Button("Reset to Defaults…", role: .destructive) {
+                    resetSnapshot = store.state.snapshot
                     isConfirmingReset = true
+                }
+                .disabled(!store.state.configAvailable)
+            }
+            if let shown = store.state.history.checkpoint {
+                LabeledContent {
+                    Text(RecoveryKind.restoreWarning)
+                        .foregroundStyle(.secondary)
+                } label: {
+                    Button(shown.kind.restoreTitle) { store.send(.restore(shown)) }
+                        .id(shown)
                 }
             }
             Button("Show setup again") {

@@ -16,8 +16,9 @@ func renderArtwork(svg: String) async throws -> CGImage {
     let view = WKWebView(frame: NSRect(x: 0, y: 0, width: side, height: side))
     let delegate = LoadDelegate()
     view.navigationDelegate = delegate
-    await withCheckedContinuation { continuation in
-        delegate.onFinish = { continuation.resume() }
+    defer { withExtendedLifetime(delegate) {} } // navigationDelegate is weak, so the delegate must outlive the await
+    try await withCheckedThrowingContinuation { continuation in
+        delegate.onFinish = { continuation.resume(with: $0) }
         view.loadHTMLString("<!doctype html><style>html,body{margin:0;overflow:hidden}svg{display:block}</style>\(unclipped)", baseURL: nil)
     }
     let configuration = WKSnapshotConfiguration()
@@ -27,9 +28,22 @@ func renderArtwork(svg: String) async throws -> CGImage {
     return snapshot.cgImage(forProposedRect: nil, context: nil, hints: nil)!
 }
 
+enum RenderError: LocalizedError {
+    case webContentTerminated
+    var errorDescription: String? { "the web content process terminated while rendering the artwork" }
+}
+
 final class LoadDelegate: NSObject, WKNavigationDelegate {
-    var onFinish: (() -> Void)?
-    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { onFinish?() }
+    var onFinish: ((Result<Void, any Error>) -> Void)?
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { finish(.success(())) }
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: any Error) { finish(.failure(error)) }
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: any Error) { finish(.failure(error)) }
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { finish(.failure(RenderError.webContentTerminated)) }
+
+    private func finish(_ result: Result<Void, any Error>) {
+        onFinish?(result)
+        onFinish = nil
+    }
 }
 
 func render(artwork: CGImage, pixels: Int) -> Data {
@@ -77,7 +91,7 @@ Task { @MainActor in
         }
         exit(EXIT_SUCCESS)
     } catch {
-        FileHandle.standardError.write(Data("make-icon failed: \(error)\n".utf8))
+        FileHandle.standardError.write(Data("make-icon failed: \(error.localizedDescription)\n".utf8))
         exit(EXIT_FAILURE)
     }
 }
